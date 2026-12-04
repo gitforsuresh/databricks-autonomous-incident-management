@@ -69,6 +69,7 @@ def get_failed_parent_run(config):
 
 def get_error_message(config):
     try:
+        from pyspark.sql.window import Window
         token = dbutils.notebook.entry_point.getDbutils().notebook().getContext().apiToken().get()
         task_run_ids = get_failed_parent_run(config)
         error_details = []
@@ -88,13 +89,18 @@ def get_error_message(config):
                 "error_message": error_output.get("error"),
                 "error_trace": error_output.get("error_trace"),
                 "state_message": metadata.get("state", {}).get("state_message"),
+                "start_time": metadata.get("start_time"),
+                "end_time": metadata.get("end_time"),
                 "notebook_path": (
                     metadata.get("tasks", [{}])[0]
                     .get("notebook_task", {})
                     .get("notebook_path")
                 ),
-                "git_source": str(
-                    settings.get("git_source", {})
+                "git_url": str(
+                    settings.get("git_source", {}).get("git_url",{})
+                ),
+                "git_branch": str(
+                    settings.get("git_source", {}).get("git_branch",{})
                 )
             }
             error_details.append(error_info)
@@ -103,8 +109,16 @@ def get_error_message(config):
         error_df = spark.createDataFrame(
             [Row(**error) for error in error_details]
         )
-        error_df = error_df.withColumn("ingested_at", F.current_timestamp()).withColumn("_ingest_date",F.current_date())
-        error_df.write.mode("overwrite").saveAsTable("job_error_details")
+        # keep only the latest run per job_name based on start/end time
+        latest_window = Window.partitionBy("job_name").orderBy(F.col("start_time").desc_nulls_last(), F.col("end_time").desc_nulls_last())
+        error_df = (
+            error_df
+            .withColumn("_run_rank", F.rank().over(latest_window))
+            .filter(F.col("_run_rank") == 1)
+            .drop("_run_rank")
+        )
+        error_df = error_df.withColumn("ingested_at", F.current_timestamp()).withColumn("_ingest_date",F.current_date()).withColumn("status", F.lit("N"))
+        error_df.write.mode("overwrite").option("mergeSchema", True).saveAsTable("job_error_details")
         return error_df
     except Exception as e:
         print(f"Error fetching error details: {e}")
