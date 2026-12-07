@@ -1,0 +1,9 @@
+command:
+  - streamlit
+  - run
+  - app.py
+env:
+  - name: DATABRICKS_WAREHOUSE_ID
+    value: 'ee3f494974d1e899'
+  - name: STREAMLIT_GATHER_USAGE_STATS
+    value: 'false'
