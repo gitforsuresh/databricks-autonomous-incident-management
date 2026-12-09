@@ -305,3 +305,32 @@ else:
     result = resume_workflow(decision, config)
 
     print("Incident Status:", result["incident_status"])
+
+# COMMAND ----------
+
+import requests
+instance = "https://dev504296.service-now.com/"
+user_name = "admin"
+password = "GN9Eq$=0iVmm"
+url = f"{instance}/api/now/table/sys_user_group"
+response = requests.get(
+    url,
+    auth=(user_name, password),
+    params={
+        "sysparm_fields": "sys_id,name",
+        "sysparm_limit": 100
+    },
+    timeout=30
+)
+response.raise_for_status()
+
+groups = response.json()["result"]
+
+for group in groups:
+    print(group["name"], group["sys_id"])
+
+#/api/now/table/incident
+
+# COMMAND ----------
+
+response
