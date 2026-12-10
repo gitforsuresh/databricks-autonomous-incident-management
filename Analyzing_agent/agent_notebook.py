@@ -32,6 +32,8 @@ class DatabricksState(TypedDict):
 
     answer: NotRequired[str]
 
+    updated_job_ids: NotRequired[list[str]]
+    
     recommendation: NotRequired[str]
 
     recommendations: NotRequired[dict[str, str]]
@@ -99,11 +101,12 @@ def welcome(state: DatabricksState):
 # COMMAND ----------
 
 def get_failed_jobs(state: DatabricksState):
-
-    _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
     
     """One row per failed job: the most recent failure's full details,
     plus every distinct error_message gathered across that job's failed runs."""
+
+    _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
     error_df = spark.read.table("job_error_details").filter(F.col("status") == "N")
 
     # a job can fail repeatedly with different errors -> gather them per job_id
@@ -227,10 +230,13 @@ def route_after_details(state: DatabricksState):
 
 def route_after_fetch(state: DatabricksState):
 
-    if not state.get("data"):
-        return END
+    if not jobs:
+    return {
+        "data": [],
+        "answer": "No failed Databricks jobs found."
+    }
 
-    return "get_job_details"
+return {"data": jobs}
     
 def route_after_selection(state: DatabricksState):
 
@@ -424,14 +430,16 @@ def update_table_node(state: DatabricksState):
         jobs = state.get("data", [])
 
     if not jobs:
-        return {}
+        return {
+            "table_updated": False,
+            "updated_job_ids": []
+        }
 
-    dt = DeltaTable.forName(
-        spark,
-        INCIDENTS_TABLE
-    )
+    dt = DeltaTable.forName(spark, INCIDENTS_TABLE)
 
     incident_map = state.get("incident_map", {})
+
+    updated_job_ids = []
 
     if state.get("human_approval"):
 
@@ -441,7 +449,6 @@ def update_table_node(state: DatabricksState):
 
             incident_number = incident_map.get(jid)
 
-            # Do not update failed incident creations
             if not incident_number:
                 continue
 
@@ -450,13 +457,14 @@ def update_table_node(state: DatabricksState):
                     (F.col("job_id") == int(jid))
                     & (F.col("status") == "N")
                 ),
-
                 set={
                     "status": F.lit("P"),
                     "incident_no": F.lit(incident_number),
                     "actioned_at": F.current_timestamp()
                 }
             )
+
+            updated_job_ids.append(jid)
 
     else:
 
@@ -470,7 +478,6 @@ def update_table_node(state: DatabricksState):
                 F.col("job_id").isin(job_ids)
                 & (F.col("status") == "N")
             ),
-
             set={
                 "status": F.lit("S"),
                 "incident_no": F.lit("incident_skipped"),
@@ -478,9 +485,13 @@ def update_table_node(state: DatabricksState):
             }
         )
 
+        updated_job_ids = [
+            str(job_id) for job_id in job_ids
+        ]
+
     return {
-    "table_updated": True,
-    "updated_job_ids": list(incident_map.keys())
+        "table_updated": bool(updated_job_ids),
+        "updated_job_ids": updated_job_ids
     }
 
 # COMMAND ----------
@@ -578,7 +589,9 @@ def run_workflow(question, config):
     )
 
 
-config = make_config("databricks_incident_003")
+config = make_config(
+    f"databricks_incident_{uuid.uuid4().hex}"
+)
 
 result = run_workflow(
     "hi",
