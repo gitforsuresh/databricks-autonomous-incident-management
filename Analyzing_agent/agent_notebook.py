@@ -17,6 +17,7 @@ from pyspark.sql import functions as F
 from pyspark.sql import Window
 import re
 from tools.agent_tools import create_servicenow_incident
+import uuid
 
 
 
@@ -58,9 +59,9 @@ class DatabricksState(TypedDict):
 
 # DBTITLE 1,Welcome / login greeting node
 MENU_OPTIONS = [
-    "List the failed jobs",
-    "Get details of failed jobs (git url, task names, errors)",
-    "Create a ServiceNow incident for the failed jobs",
+    "Would you like to know the failed job details?",
+    "Would you like to know the long-running jobs?",
+    "Would you like to create a ServiceNow incident?"
 ]
 
 GREETINGS = ("", "hi", "hello", "hey", "start", "menu", "help")
@@ -80,9 +81,15 @@ def wants_job_listing(question: str) -> bool:
 
 
 def route_start(state: DatabricksState):
-    """Greeting at login -> welcome menu; a real question goes straight to work."""
-    if (state.get("question") or "").strip().lower() in GREETINGS:
+
+    question = (state.get("question") or "").lower().strip()
+
+    if question in GREETINGS:
         return "welcome"
+
+    if "long-running" in question or "long running" in question:
+        return "get_long_running_jobs"
+
     return "get_failed_jobs"
 
 
@@ -144,45 +151,16 @@ def get_job_details(state: DatabricksState):
     question = state["question"].lower()
     jobs = state["data"]
 
-    if "github" in question or "git url" in question:
+    if "failed job details" in question:
 
         answer = [
             {
-                "git_url": job["git_url"],
-                "git_branch": job["git_branch"]
-            }
-            for job in jobs
-        ]
-
-    elif "task name" in question:
-
-        answer = [
-            {
-                "job_name": job["job_name"],
-                "task_key": job["task_key"]
-            }
-            for job in jobs
-        ]
-
-    elif wants_job_listing(question):
-
-        # failed-jobs listing with a quick failure summary per job
-        answer = [
-            {
-                "job_name": job["job_name"],
-                "job_url": job["job_url"],
-                "failed_run_count": job.get("failed_run_count"),
-                "error_messages": job.get("error_messages")
-            }
-            for job in jobs
-        ]
-
-    elif "error" in question:
-
-        answer = [
-            {
-                "error_message": job["error_message"],
-                "error_trace": job["error_trace"]
+                "job_name": job.get("job_name"),
+                "task_key": job.get("task_key"),
+                "job_url": job.get("job_url"),
+                "error_message": job.get("error_message"),
+                "error_trace": job.get("error_trace"),
+                "git_url": job.get("git_url")
             }
             for job in jobs
         ]
@@ -191,6 +169,28 @@ def get_job_details(state: DatabricksState):
         answer = jobs
 
     return {"answer": str(answer)}
+
+# COMMAND ----------
+
+def get_long_running_jobs(state: DatabricksState):
+
+    long_running_df = (
+        spark.read.table("job_error_details")
+        .filter(
+            (F.col("run_status") == "LONG_RUNNING") &
+            (F.col("status") == "N")
+        )
+    )
+
+    jobs = [
+        row.asDict()
+        for row in long_running_df.collect()
+    ]
+
+    return {
+        "data": jobs,
+        "answer": str(jobs) if jobs else "No long-running jobs found."
+    }
 
 # COMMAND ----------
 
@@ -230,13 +230,10 @@ def route_after_details(state: DatabricksState):
 
 def route_after_fetch(state: DatabricksState):
 
-    if not jobs:
-    return {
-        "data": [],
-        "answer": "No failed Databricks jobs found."
-    }
+    if not state.get("data"):
+        return END
 
-return {"data": jobs}
+    return "get_job_details"
     
 def route_after_selection(state: DatabricksState):
 
@@ -498,11 +495,14 @@ def update_table_node(state: DatabricksState):
 
 # DBTITLE 1,Build workflow graph
 def build_workflow():
+
     graph = StateGraph(DatabricksState)
 
+    # Register nodes
     graph.add_node("welcome", welcome)
     graph.add_node("get_failed_jobs", get_failed_jobs)
     graph.add_node("get_job_details", get_job_details)
+    graph.add_node("get_long_running_jobs", get_long_running_jobs)
     graph.add_node("select_jobs_for_incident", select_jobs_for_incident)
     graph.add_node("generate_recommendation", generate_recommendation)
     graph.add_node("human_approval", human_approval)
@@ -510,44 +510,70 @@ def build_workflow():
     graph.add_node("skip_incident", skip_incident)
     graph.add_node("update_table", update_table_node)
 
-    # greeting / login -> welcome menu; a real question goes straight to work
+    # START: Route based on user request
     graph.add_conditional_edges(
         START,
         route_start,
-        {"welcome": "welcome", "get_failed_jobs": "get_failed_jobs"},
+        {
+            "welcome": "welcome",
+            "get_failed_jobs": "get_failed_jobs",
+            "get_long_running_jobs": "get_long_running_jobs"
+        }
     )
-    graph.add_edge("welcome", "get_failed_jobs")
 
+    # Welcome menu: Route based on selected option
     graph.add_conditional_edges(
-    "get_failed_jobs",
-    route_after_fetch,
-    {
-        "get_job_details": "get_job_details",
-        END: END
-    }
-)
-
-    # after the failed-jobs listing, ask which job names to raise incidents
-    # for; any other question continues to the recommendation as before
-    graph.add_conditional_edges(
-    "get_job_details",
-    route_after_details,
-    {
-        "select_jobs_for_incident": "select_jobs_for_incident",
-        END: END
-    }
+        "welcome",
+        route_start,
+        {
+            "get_failed_jobs": "get_failed_jobs",
+            "get_long_running_jobs": "get_long_running_jobs"
+        }
     )
+
+    # Failed jobs: Check whether jobs exist
+    graph.add_conditional_edges(
+        "get_failed_jobs",
+        route_after_fetch,
+        {
+            "get_job_details": "get_job_details",
+            END: END
+        }
+    )
+
+    # Job details: Information request or incident creation
+    graph.add_conditional_edges(
+        "get_job_details",
+        route_after_details,
+        {
+            "select_jobs_for_incident": "select_jobs_for_incident",
+            END: END
+        }
+    )
+
+    # Long-running jobs: Display results and finish
+    graph.add_edge(
+        "get_long_running_jobs",
+        END
+    )
+
+    # Job selection
     graph.add_conditional_edges(
         "select_jobs_for_incident",
         route_after_selection,
         {
             "generate_recommendation": "generate_recommendation",
-            "skip_incident": "skip_incident",
-        },
+            "skip_incident": "skip_incident"
+        }
     )
 
-    graph.add_edge("generate_recommendation", "human_approval")
+    # Generate recommendations and request approval
+    graph.add_edge(
+        "generate_recommendation",
+        "human_approval"
+    )
 
+    # Human approval routing
     graph.add_conditional_edges(
         "human_approval",
         route_approval,
@@ -557,13 +583,15 @@ def build_workflow():
         }
     )
 
-    # both outcomes end in update_table: rows get status P + the created
-    # incident_no, or status S + 'incident_skipped', plus actioned_at
+    # Update tracking table
     graph.add_edge("create_incident", "update_table")
     graph.add_edge("skip_incident", "update_table")
+
+    # Finish workflow
     graph.add_edge("update_table", END)
 
     memory = InMemorySaver()
+
     return graph.compile(checkpointer=memory)
 
 
