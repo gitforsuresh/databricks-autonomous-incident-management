@@ -229,10 +229,12 @@ def find_long_running_runs():
     inserted separately under the real task_key."""
     threshold_minutes = CONFIG["long_running"]["threshold_minutes"]
     seen = {
-        (r["run_id"], r["task_key"])
-        for r in spark.sql(
-            f"SELECT run_id, task_key FROM {TABLE} WHERE run_status = 'LONG_RUNNING'"
-        ).collect()
+    (r["run_id"], r["task_key"])
+    for r in spark.sql(f"""
+        SELECT run_id, task_key
+        FROM {TABLE}
+        WHERE task_key = 'long_running'
+    """).collect()
     }
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     rows = []
