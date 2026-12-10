@@ -25,15 +25,32 @@ from tools.agent_tools import create_servicenow_incident
 
 # DBTITLE 1,State definition
 class DatabricksState(TypedDict):
+
     question: str
+
     data: NotRequired[list[dict[str, Any]]]
+
     answer: NotRequired[str]
+
+    recommendation: NotRequired[str]
+
     recommendations: NotRequired[dict[str, str]]
+
     selected_jobs: NotRequired[list[dict[str, Any]]]
+
     human_approval: NotRequired[bool]
+
     incident_number: NotRequired[str]
+
     incident_map: NotRequired[dict[str, str]]
+
+    incident_sys_id_map: NotRequired[dict[str, str]]
+
+    incident_errors: NotRequired[dict[str, str]]
+
     incident_status: NotRequired[str]
+
+    table_updated: NotRequired[bool]
 
 # COMMAND ----------
 
@@ -200,11 +217,11 @@ def select_jobs_for_incident(state: DatabricksState):
 
 
 def route_after_details(state: DatabricksState):
-    """After the failed-jobs listing, ask which jobs to action; any other
-    question continues straight to the recommendation as before."""
+
     if wants_job_listing(state["question"]):
         return "select_jobs_for_incident"
-    return "generate_recommendation"
+
+    return END
 
 
 def route_after_selection(state: DatabricksState):
@@ -217,48 +234,57 @@ def route_after_selection(state: DatabricksState):
 # COMMAND ----------
 
 # DBTITLE 1,generate_recommendation (selected jobs)
-def generate_recommendation(state: AgentState):
+def generate_recommendation(state: DatabricksState):
 
-    rows = state.get("data") or []
-    selected = set(state.get("selected_jobs") or [])
+    jobs = state.get("selected_jobs")
+
+    if jobs is None:
+        jobs = state.get("data", [])
 
     recommendations = {}
 
-    for row in rows:
+    for job in jobs:
 
-        jid = str(row.get("job_id", ""))
+        jid = str(job["job_id"])
 
-        if jid not in selected:
-            continue
+        errors = job.get("error_messages") or [
+            job.get("error_message", "")
+        ]
 
-        error = str(row.get("error_message") or "")
+        notes = []
 
-        if "NameError" in error:
-            suggestion = "Check whether the variable is defined."
+        for error in errors:
 
-        elif "SyntaxError" in error:
-            suggestion = "Check Python syntax and missing colons."
+            error = str(error or "")
 
-        elif "timeout" in error.lower():
-            suggestion = "Review execution time and timeout configuration."
+            if "NameError" in error:
+                suggestion = "Check whether the variable is defined."
 
-        else:
-            suggestion = "Review the error trace."
+            elif "SyntaxError" in error:
+                suggestion = "Check Python syntax and missing colons."
 
-        note = (
-            f"Job: {row.get('job_name')}\n"
-            f"Task: {row.get('task_key')}\n"
-            f"Error: {error}\n"
-            f"Recommendation: {suggestion}"
-        )
+            elif "timeout" in error.lower():
+                suggestion = "Review execution time and timeout configuration."
+
+            else:
+                suggestion = "Review the error trace."
+
+            notes.append(
+                f"Error: {error}\n"
+                f"Suggestion: {suggestion}"
+            )
 
         recommendations[jid] = (
-            recommendations.get(jid, "") + "\n\n" + note
-        ).strip()
+            f"Job: {job['job_name']}\n"
+            f"Task: {job.get('task_key', '')}\n\n"
+            + "\n\n".join(notes)
+        )
 
     return {
         "recommendations": recommendations,
-        "recommendation": "\n\n".join(recommendations.values())
+        "recommendation": "\n\n".join(
+            recommendations.values()
+        )
     }
 
 # COMMAND ----------
@@ -288,32 +314,82 @@ def route_approval(state: DatabricksState):
 
 # DBTITLE 1,create_incident_node (per selected job)
 def create_incident_node(state: DatabricksState):
-    """Create one ServiceNow incident per job the user selected."""
-    jobs = state.get("selected_jobs") or state["data"]
+
+    jobs = state.get("selected_jobs")
+
+    if jobs is None:
+        jobs = state.get("data", [])
+
+    recommendations = state.get("recommendations", {})
 
     created = []
+
     incident_map = {}
+    incident_sys_id_map = {}
+    incident_errors = {}
+
     for job in jobs:
-        result = create_servicenow_incident.invoke({
-            "short_description": f"Databricks job failed: {job['job_name']}",
-            "description": (
-                f"Job: {job['job_name']} (id {job['job_id']})\n"
-                f"Task: {job['task_key']}\n"
-                f"Job run URL: {job['job_url']}\n"
-                f"Git: {job['git_url']} (branch {job['git_branch']})\n\n"
-                f"Error messages: {job.get('error_messages') or [job['error_message']]}\n\n"
-                f"Error trace:\n{job['error_trace']}"
-            ),
-            "work_notes": state["recommendation"]
-        })
-        created.append((job["job_name"], result["number"]))
-        incident_map[str(job["job_id"])] = result["number"]
+
+        jid = str(job["job_id"])
+
+        try:
+
+            result = create_servicenow_incident.invoke({
+
+                "short_description": (
+                    f"Databricks job failed: {job['job_name']}"
+                ),
+
+                "description": (
+                    f"Job: {job['job_name']} (id {jid})\n"
+                    f"Task: {job.get('task_key', '')}\n"
+                    f"Job run URL: {job.get('job_url', '')}\n"
+                    f"Git: {job.get('git_url', '')} "
+                    f"(branch {job.get('git_branch', '')})\n\n"
+                    f"Error messages:\n"
+                    f"{chr(10).join(job.get('error_messages') or [])}\n\n"
+                    f"Error trace:\n{job.get('error_trace', '')}"
+                ),
+
+                "work_notes": (
+                    "Rule-Based Troubleshooting Recommendations\n\n"
+                    + recommendations.get(
+                        jid,
+                        "No recommendation available."
+                    )
+                    + "\n\nPlease validate before implementation."
+                )
+
+            })
+
+            incident_map[jid] = result["number"]
+
+            incident_sys_id_map[jid] = result["sys_id"]
+
+            created.append(
+                (job["job_name"], result["number"])
+            )
+
+        except Exception as exc:
+
+            incident_errors[jid] = str(exc)
 
     return {
-        "incident_number": ", ".join(number for _, number in created),
+
+        "incident_number": ", ".join(
+            number for _, number in created
+        ),
+
         "incident_map": incident_map,
-        "incident_status": "Incident(s) created - "
-        + "; ".join(f"{name}: {number}" for name, number in created),
+
+        "incident_sys_id_map": incident_sys_id_map,
+
+        "incident_errors": incident_errors,
+
+        "incident_status": (
+            f"Created {len(created)} incident(s). "
+            f"Failed: {len(incident_errors)}."
+        )
     }
 
 # COMMAND ----------
@@ -333,43 +409,70 @@ INCIDENTS_TABLE = "job_error_details"
 
 
 def update_table_node(state: DatabricksState):
-    """After the incident decision, mark the processed rows in job_error_details:
 
-    - approved & created: status='P', incident_no=<ServiceNow number>, actioned_at=now
-    - skipped:            status='S', incident_no='incident_skipped', actioned_at=now
+    jobs = state.get("selected_jobs")
 
-    Only rows still in status='N' are touched. On approval each job gets its own
-    incident number; when skipped (either at the job selection or the approval
-    step) every pending job that was in scope is marked as skipped.
-    """
-    # jobs in scope: the ones the user selected for an incident; falls back to
-    # every pending failed job when no selection was made (selection 'none')
-    jobs = state.get("selected_jobs") or state["data"]
-    job_ids = [int(job["job_id"]) for job in jobs]
+    if jobs is None:
+        jobs = state.get("data", [])
 
-    dt = DeltaTable.forName(spark, INCIDENTS_TABLE)
+    if not jobs:
+        return {}
+
+    dt = DeltaTable.forName(
+        spark,
+        INCIDENTS_TABLE
+    )
+
+    incident_map = state.get("incident_map", {})
 
     if state.get("human_approval"):
-        incident_map = state.get("incident_map", {})
+
         for job in jobs:
-            jid = int(job["job_id"])
+
+            jid = str(job["job_id"])
+
+            incident_number = incident_map.get(jid)
+
+            # Do not update failed incident creations
+            if not incident_number:
+                continue
+
             dt.update(
-                condition=(F.col("job_id") == jid) & (F.col("status") == "N"),
+                condition=(
+                    (F.col("job_id") == int(jid))
+                    & (F.col("status") == "N")
+                ),
+
                 set={
                     "status": F.lit("P"),
-                    "incident_no": F.lit(str(incident_map.get(str(jid), ""))),
-                    "actioned_at": F.current_timestamp(),
-                },
+                    "incident_no": F.lit(incident_number),
+                    "actioned_at": F.current_timestamp()
+                }
             )
+
     else:
+
+        job_ids = [
+            int(job["job_id"])
+            for job in jobs
+        ]
+
         dt.update(
-            condition=F.col("job_id").isin(job_ids) & (F.col("status") == "N"),
+            condition=(
+                F.col("job_id").isin(job_ids)
+                & (F.col("status") == "N")
+            ),
+
             set={
                 "status": F.lit("S"),
                 "incident_no": F.lit("incident_skipped"),
-                "actioned_at": F.current_timestamp(),
-            },
+                "actioned_at": F.current_timestamp()
+            }
         )
+
+    return {
+        "table_updated": True
+    }
 
 # COMMAND ----------
 
@@ -400,12 +503,12 @@ def build_workflow():
     # after the failed-jobs listing, ask which job names to raise incidents
     # for; any other question continues to the recommendation as before
     graph.add_conditional_edges(
-        "get_job_details",
-        route_after_details,
-        {
-            "select_jobs_for_incident": "select_jobs_for_incident",
-            "generate_recommendation": "generate_recommendation",
-        },
+    "get_job_details",
+    route_after_details,
+    {
+        "select_jobs_for_incident": "select_jobs_for_incident",
+        END: END
+    }
     )
     graph.add_conditional_edges(
         "select_jobs_for_incident",
