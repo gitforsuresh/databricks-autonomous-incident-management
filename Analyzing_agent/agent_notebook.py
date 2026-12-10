@@ -114,7 +114,13 @@ def get_failed_jobs(state: DatabricksState):
 
     _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
-    error_df = spark.read.table("job_error_details").filter(F.col("status") == "N")
+    error_df = (
+        spark.read.table("job_error_details")
+        .filter(
+            (F.col("run_status") == "FAILED") &
+            (F.col("status") == "N")
+        )
+    )
 
     # a job can fail repeatedly with different errors -> gather them per job_id
     per_job = error_df.groupBy("job_id").agg(

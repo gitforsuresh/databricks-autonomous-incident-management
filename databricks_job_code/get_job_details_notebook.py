@@ -269,6 +269,75 @@ def find_long_running_runs():
         })
     return rows
 
+def reconcile_long_running_jobs():
+    """Update previously flagged long-running jobs that have finished."""
+
+    # Retrieve currently active Databricks run IDs
+    active_run_ids = {
+        run.run_id
+        for run in w.jobs.list_runs(active_only=True)
+    }
+
+    # Retrieve previously detected long-running jobs
+    long_running_df = (
+        spark.table(TABLE)
+        .filter(
+            (F.col("run_status") == "LONG_RUNNING") &
+            (F.col("status") == "N")
+        )
+    )
+
+    long_running_runs = (
+        long_running_df
+        .select("run_id")
+        .distinct()
+        .collect()
+    )
+
+    for row in long_running_runs:
+
+        run_id = row["run_id"]
+
+        if run_id not in active_run_ids:
+
+            try:
+                # Confirm the run has actually reached a terminal state
+                run = w.jobs.get_run(run_id=run_id)
+
+                if not run.state or not run.state.life_cycle_state:
+                    continue
+
+                lifecycle = run.state.life_cycle_state.value
+
+                if lifecycle not in (
+                    "TERMINATED",
+                    "SKIPPED",
+                    "INTERNAL_ERROR"
+                ):
+                    continue
+
+                result_state = (
+                    run.state.result_state.value
+                    if run.state.result_state
+                    else "COMPLETED"
+                )
+
+                end_time = run.end_time
+
+                spark.sql(f"""
+                    UPDATE {TABLE}
+                    SET run_status = '{result_state}',
+                        end_time = {int(end_time) if end_time else 'NULL'}
+                    WHERE run_id = {int(run_id)}
+                      AND run_status = 'LONG_RUNNING'
+                """)
+
+                print(
+                    f"Run {run_id} finished with status {result_state}"
+                )
+
+            except Exception as e:
+                print(f"Could not reconcile run {run_id}: {e}")
 
 def merge_rows(rows):
     """Append-only upsert on (run_id, task_key): inserts new rows and never
@@ -299,16 +368,49 @@ def merge_rows(rows):
 
 # DBTITLE 1,Run the ingest
 if __name__ == "__main__":
+
+    # Step 1: Ensure Delta table exists
     ensure_table()
+
+    # Step 2: Reconcile previously detected long-running jobs
+    reconcile_long_running_jobs()
+
+    # Step 3: Discover newly failed jobs
     failures = discover_new_failures()
-    print(f"new failed parent runs discovered: {failures.count()}")
+
+    print(
+        f"New failed parent runs discovered: {failures.count()}"
+    )
+
+    # Step 4: Retrieve failed-task details
     rows = enrich_new_failures(failures)
-    print(f"failed rows to merge: {len(rows)}")
+
+    print(
+        f"Failed rows to merge: {len(rows)}"
+    )
+
+    # Step 5: Detect currently long-running jobs
     long_rows = find_long_running_runs()
-    print(f"long-running rows to merge: {len(long_rows)}")
+
+    print(
+        f"Long-running rows to merge: {len(long_rows)}"
+    )
+
+    # Step 6: Merge new records
     merge_rows(rows + long_rows)
+
+    # Step 7: Display tracking table
     display(
         spark.table(TABLE)
         .orderBy(F.col("ingested_at").desc())
-        .select("job_id", "job_name", "run_id", "task_key", "run_status", "status", "job_url", "ingested_at")
+        .select(
+            "job_id",
+            "job_name",
+            "run_id",
+            "task_key",
+            "run_status",
+            "status",
+            "job_url",
+            "ingested_at"
+        )
     )
