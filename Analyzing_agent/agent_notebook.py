@@ -14,34 +14,111 @@ from langgraph.types import interrupt, Command
 from langgraph.checkpoint.memory import InMemorySaver
 from typing import TypedDict, NotRequired, Any
 from pyspark.sql import functions as F
+from pyspark.sql import Window
+import re
+from tools.agent_tools import create_servicenow_incident
 
 
 
 
 # COMMAND ----------
 
+# DBTITLE 1,State definition
 class DatabricksState(TypedDict):
     question: str
-
     data: NotRequired[list[dict[str, Any]]]
     answer: NotRequired[str]
-
-    recommendation: NotRequired[str]
+    recommendations: NotRequired[dict[str, str]]
+    selected_jobs: NotRequired[list[dict[str, Any]]]
     human_approval: NotRequired[bool]
-
     incident_number: NotRequired[str]
+    incident_map: NotRequired[dict[str, str]]
     incident_status: NotRequired[str]
+
+# COMMAND ----------
+
+# DBTITLE 1,Welcome / login greeting node
+MENU_OPTIONS = [
+    "List the failed jobs",
+    "Get details of failed jobs (git url, task names, errors)",
+    "Create a ServiceNow incident for the failed jobs",
+]
+
+GREETINGS = ("", "hi", "hello", "hey", "start", "menu", "help")
+
+
+def wants_job_listing(question: str) -> bool:
+    """True when the user wants the failed-jobs listing (and afterwards gets
+    asked which job names to raise incidents for)."""
+    q = question.lower()
+    if "job name" in q:
+        return True
+    if "list" in q and "job" in q:
+        return True
+    if "create" in q and "incident" in q:
+        return True
+    return False
+
+
+def route_start(state: DatabricksState):
+    """Greeting at login -> welcome menu; a real question goes straight to work."""
+    if (state.get("question") or "").strip().lower() in GREETINGS:
+        return "welcome"
+    return "get_failed_jobs"
+
+
+def welcome(state: DatabricksState):
+    """Greet the user when they log in and let them pick what to do next."""
+    choice = interrupt({
+        "question": (
+            "Hi! I am your Databricks incident-management agent.\n"
+            "I can help you find failed jobs, look up their details and "
+            "create ServiceNow incidents.\nWhat would you like to do?"
+        ),
+        "options": MENU_OPTIONS,
+    })
+    return {"question": str(choice)}
 
 # COMMAND ----------
 
 def get_failed_jobs(state: DatabricksState):
 
-    error_df = (spark.read.table("job_error_details").filter(F.col("status") == "N"))
-    jobs = [row.asDict()for row in error_df.collect()]
-    return {"data": jobs} 
+    _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+    
+    """One row per failed job: the most recent failure's full details,
+    plus every distinct error_message gathered across that job's failed runs."""
+    error_df = spark.read.table("job_error_details").filter(F.col("status") == "N")
+
+    # a job can fail repeatedly with different errors -> gather them per job_id
+    per_job = error_df.groupBy("job_id").agg(
+        F.collect_set("error_message").alias("error_messages"),
+        F.countDistinct("run_id").alias("failed_run_count"),
+    )
+
+    # row_number is deterministic here because the ordering is explicit:
+    # the latest failed run (end_time, falling back to start_time) wins
+    w = Window.partitionBy("job_id").orderBy(
+        F.coalesce("end_time", "start_time").desc(), F.col("run_id").desc()
+    )
+    latest = (
+        error_df.withColumn("rn", F.row_number().over(w))
+        .filter(F.col("rn") == 1)
+        .drop("rn")
+        .join(per_job, "job_id")
+    )
+
+    jobs = []
+    for row in latest.collect():
+        d = row.asDict()
+        d["error_messages"] = sorted(m for m in d["error_messages"] if m)
+        d["error_message"] = _ANSI_RE.sub("", d.get("error_message") or "")
+        d["error_trace"] = _ANSI_RE.sub("", d.get("error_trace") or "")
+        jobs.append(d)
+    return {"data": jobs}
 
 # COMMAND ----------
 
+# DBTITLE 1,get_job_details (with job listing branch)
 def get_job_details(state: DatabricksState):
 
     question = state["question"].lower()
@@ -57,7 +134,7 @@ def get_job_details(state: DatabricksState):
             for job in jobs
         ]
 
-    elif "job name" in question and "task name" in question:
+    elif "task name" in question:
 
         answer = [
             {
@@ -67,20 +144,16 @@ def get_job_details(state: DatabricksState):
             for job in jobs
         ]
 
-    elif "job name" in question:
+    elif wants_job_listing(question):
 
+        # failed-jobs listing with a quick failure summary per job
         answer = [
-            {"job_name": job["job_name"]}
-            for job in jobs
-        ]
-
-    elif any(
-        keyword in question
-        for keyword in ["task name", "task names", "failed tasks"]
-    ):
-
-        answer = [
-            {"task_key": job["task_key"]}
+            {
+                "job_name": job["job_name"],
+                "job_url": job["job_url"],
+                "failed_run_count": job.get("failed_run_count"),
+                "error_messages": job.get("error_messages")
+            }
             for job in jobs
         ]
 
@@ -101,15 +174,64 @@ def get_job_details(state: DatabricksState):
 
 # COMMAND ----------
 
-def generate_recommendation(state: DatabricksState):
-
+# DBTITLE 1,Job selection interrupt + routes
+def select_jobs_for_incident(state: DatabricksState):
+    """After listing the failed jobs, ask the user which job names to
+    raise ServiceNow incidents for (comma-separated, or 'none')."""
     jobs = state["data"]
+    job_names = sorted({job["job_name"] for job in jobs})
 
-    recommendations = []
+    selection = interrupt({
+        "question": (
+            "These are the failed jobs. For which job(s) should I create a "
+            "ServiceNow incident? (comma-separated job names, or 'none')"
+        ),
+        "failed_jobs": job_names,
+        "options": job_names + ["none"],
+    })
 
-    for job in jobs:
+    text = str(selection).strip()
+    if not text or text.lower() in ("none", "no", "skip", "cancel", "exit"):
+        return {"selected_jobs": []}
 
-        error = job["error_message"]
+    picked = {name.strip().lower() for name in text.split(",") if name.strip()}
+    selected = [job for job in jobs if job["job_name"].lower() in picked]
+    return {"selected_jobs": selected}
+
+
+def route_after_details(state: DatabricksState):
+    """After the failed-jobs listing, ask which jobs to action; any other
+    question continues straight to the recommendation as before."""
+    if wants_job_listing(state["question"]):
+        return "select_jobs_for_incident"
+    return "generate_recommendation"
+
+
+def route_after_selection(state: DatabricksState):
+
+    if state.get("selected_jobs"):
+        return "generate_recommendation"
+
+    return "skip_incident"
+
+# COMMAND ----------
+
+# DBTITLE 1,generate_recommendation (selected jobs)
+def generate_recommendation(state: AgentState):
+
+    rows = state.get("data") or []
+    selected = set(state.get("selected_jobs") or [])
+
+    recommendations = {}
+
+    for row in rows:
+
+        jid = str(row.get("job_id", ""))
+
+        if jid not in selected:
+            continue
+
+        error = str(row.get("error_message") or "")
 
         if "NameError" in error:
             suggestion = "Check whether the variable is defined."
@@ -117,17 +239,26 @@ def generate_recommendation(state: DatabricksState):
         elif "SyntaxError" in error:
             suggestion = "Check Python syntax and missing colons."
 
+        elif "timeout" in error.lower():
+            suggestion = "Review execution time and timeout configuration."
+
         else:
             suggestion = "Review the error trace."
 
-        recommendations.append(
-            f"Job: {job['job_name']}\n"
+        note = (
+            f"Job: {row.get('job_name')}\n"
+            f"Task: {row.get('task_key')}\n"
             f"Error: {error}\n"
-            f"Suggestion: {suggestion}"
+            f"Recommendation: {suggestion}"
         )
 
+        recommendations[jid] = (
+            recommendations.get(jid, "") + "\n\n" + note
+        ).strip()
+
     return {
-        "recommendation": "\n\n".join(recommendations)
+        "recommendations": recommendations,
+        "recommendation": "\n\n".join(recommendations.values())
     }
 
 # COMMAND ----------
@@ -155,16 +286,34 @@ def route_approval(state: DatabricksState):
 
 # COMMAND ----------
 
-def create_incident(state: DatabricksState):
+# DBTITLE 1,create_incident_node (per selected job)
+def create_incident_node(state: DatabricksState):
+    """Create one ServiceNow incident per job the user selected."""
+    jobs = state.get("selected_jobs") or state["data"]
 
-    print("Simulating incident creation...")
-
-    print("Incident Notes:")
-    print(state["recommendation"])
+    created = []
+    incident_map = {}
+    for job in jobs:
+        result = create_servicenow_incident.invoke({
+            "short_description": f"Databricks job failed: {job['job_name']}",
+            "description": (
+                f"Job: {job['job_name']} (id {job['job_id']})\n"
+                f"Task: {job['task_key']}\n"
+                f"Job run URL: {job['job_url']}\n"
+                f"Git: {job['git_url']} (branch {job['git_branch']})\n\n"
+                f"Error messages: {job.get('error_messages') or [job['error_message']]}\n\n"
+                f"Error trace:\n{job['error_trace']}"
+            ),
+            "work_notes": state["recommendation"]
+        })
+        created.append((job["job_name"], result["number"]))
+        incident_map[str(job["job_id"])] = result["number"]
 
     return {
-        "incident_number": "DEMO-INC-001",
-        "incident_status": "Created (Simulation)"
+        "incident_number": ", ".join(number for _, number in created),
+        "incident_map": incident_map,
+        "incident_status": "Incident(s) created - "
+        + "; ".join(f"{name}: {number}" for name, number in created),
     }
 
 # COMMAND ----------
@@ -177,41 +326,97 @@ def skip_incident(state: DatabricksState):
 
 # COMMAND ----------
 
+# DBTITLE 1,update_table node (status P/S + incident_no + actioned_at)
+from delta.tables import DeltaTable
+
+INCIDENTS_TABLE = "job_error_details"
+
+
+def update_table_node(state: DatabricksState):
+    """After the incident decision, mark the processed rows in job_error_details:
+
+    - approved & created: status='P', incident_no=<ServiceNow number>, actioned_at=now
+    - skipped:            status='S', incident_no='incident_skipped', actioned_at=now
+
+    Only rows still in status='N' are touched. On approval each job gets its own
+    incident number; when skipped (either at the job selection or the approval
+    step) every pending job that was in scope is marked as skipped.
+    """
+    # jobs in scope: the ones the user selected for an incident; falls back to
+    # every pending failed job when no selection was made (selection 'none')
+    jobs = state.get("selected_jobs") or state["data"]
+    job_ids = [int(job["job_id"]) for job in jobs]
+
+    dt = DeltaTable.forName(spark, INCIDENTS_TABLE)
+
+    if state.get("human_approval"):
+        incident_map = state.get("incident_map", {})
+        for job in jobs:
+            jid = int(job["job_id"])
+            dt.update(
+                condition=(F.col("job_id") == jid) & (F.col("status") == "N"),
+                set={
+                    "status": F.lit("P"),
+                    "incident_no": F.lit(str(incident_map.get(str(jid), ""))),
+                    "actioned_at": F.current_timestamp(),
+                },
+            )
+    else:
+        dt.update(
+            condition=F.col("job_id").isin(job_ids) & (F.col("status") == "N"),
+            set={
+                "status": F.lit("S"),
+                "incident_no": F.lit("incident_skipped"),
+                "actioned_at": F.current_timestamp(),
+            },
+        )
+
+# COMMAND ----------
+
 # DBTITLE 1,Build workflow graph
 def build_workflow():
     graph = StateGraph(DatabricksState)
 
+    graph.add_node("welcome", welcome)
     graph.add_node("get_failed_jobs", get_failed_jobs)
-
     graph.add_node("get_job_details", get_job_details)
-
-    graph.add_node(
-        "generate_recommendation",
-        generate_recommendation
-    )
-
+    graph.add_node("select_jobs_for_incident", select_jobs_for_incident)
+    graph.add_node("generate_recommendation", generate_recommendation)
     graph.add_node("human_approval", human_approval)
-
-    graph.add_node("create_incident", create_incident)
-
+    graph.add_node("create_incident", create_incident_node)
     graph.add_node("skip_incident", skip_incident)
+    graph.add_node("update_table", update_table_node)
 
-    graph.add_edge(START, "get_failed_jobs")
-
-    graph.add_edge(
-        "get_failed_jobs",
-        "get_job_details"
+    # greeting / login -> welcome menu; a real question goes straight to work
+    graph.add_conditional_edges(
+        START,
+        route_start,
+        {"welcome": "welcome", "get_failed_jobs": "get_failed_jobs"},
     )
+    graph.add_edge("welcome", "get_failed_jobs")
 
-    graph.add_edge(
+    graph.add_edge("get_failed_jobs", "get_job_details")
+
+    # after the failed-jobs listing, ask which job names to raise incidents
+    # for; any other question continues to the recommendation as before
+    graph.add_conditional_edges(
         "get_job_details",
-        "generate_recommendation"
+        route_after_details,
+        {
+            "select_jobs_for_incident": "select_jobs_for_incident",
+            "generate_recommendation": "generate_recommendation",
+        },
+    )
+    graph.add_conditional_edges(
+        "select_jobs_for_incident",
+        route_after_selection,
+        {
+            "generate_recommendation": "generate_recommendation",
+            "skip_incident": "skip_incident",
+        },
     )
 
-    graph.add_edge(
-        "generate_recommendation",
-        "human_approval"
-    )
+    graph.add_edge("generate_recommendation", "human_approval")
 
     graph.add_conditional_edges(
         "human_approval",
@@ -222,15 +427,14 @@ def build_workflow():
         }
     )
 
-    graph.add_edge("create_incident", END)
-
-    graph.add_edge("skip_incident", END)
+    # both outcomes end in update_table: rows get status P + the created
+    # incident_no, or status S + 'incident_skipped', plus actioned_at
+    graph.add_edge("create_incident", "update_table")
+    graph.add_edge("skip_incident", "update_table")
+    graph.add_edge("update_table", END)
 
     memory = InMemorySaver()
-
-    return graph.compile(
-        checkpointer=memory
-    )
+    return graph.compile(checkpointer=memory)
 
 
 workflow = build_workflow()
@@ -255,37 +459,46 @@ def run_workflow(question, config):
     )
 
 
-config = make_config("databricks_incident_002")
+config = make_config("databricks_incident_003")
 
 result = run_workflow(
-    "Provide the git url for the failed jobs",
+    "hi",
     config
 )
 
 # COMMAND ----------
 
-result['answer']
+# DBTITLE 1,Answer display
+result.get("answer", "(no answer yet - waiting for your input)")
 
 # COMMAND ----------
 
-# DBTITLE 1,Show approval request
-def show_approval_request(res):
+# DBTITLE 1,Show interrupt / agent prompt
+def show_interrupt(res):
+    """Print whatever the agent is waiting on: the welcome menu, the job
+    selection prompt, or the incident approval request."""
+    if "__interrupt__" not in res:
+        print("Nothing pending - the run finished.")
+        return
 
-    if "__interrupt__" in res:
+    payload = res["__interrupt__"][0].value
+    print(payload["question"])
 
-        approval_request = res["__interrupt__"][0].value
+    if "options" in payload:
+        print("\nOptions:")
+        for option in payload["options"]:
+            print(f"  - {option}")
+    if "failed_jobs" in payload:
+        print("\nFailed jobs:", ", ".join(payload["failed_jobs"]))
+    if "recommendation" in payload:
+        print("\nRecommendations:\n" + payload["recommendation"])
 
-        print(approval_request["question"])
 
-        print("\nRecommendations:")
-        print(approval_request["recommendation"])
-
-
-show_approval_request(result)
+show_interrupt(result)
 
 # COMMAND ----------
 
-# DBTITLE 1,Resume workflow after human decision
+# DBTITLE 1,Resume workflow after user input
 def resume_workflow(decision, config):
 
     return workflow.invoke(
@@ -294,43 +507,11 @@ def resume_workflow(decision, config):
     )
 
 
-decision = input(
-    "Would you like to create an incident? (yes/no): "
-).strip().lower()
+decision = input("Your choice: ").strip()
 
-if decision not in ("yes", "no"):
-    print("Invalid response. Please enter yes or no.")
+result = resume_workflow(decision, config)
 
-else:
-    result = resume_workflow(decision, config)
-
+if "incident_status" in result:
     print("Incident Status:", result["incident_status"])
-
-# COMMAND ----------
-
-import requests
-instance = "https://dev504296.service-now.com/"
-user_name = "admin"
-password = "GN9Eq$=0iVmm"
-url = f"{instance}/api/now/table/sys_user_group"
-response = requests.get(
-    url,
-    auth=(user_name, password),
-    params={
-        "sysparm_fields": "sys_id,name",
-        "sysparm_limit": 100
-    },
-    timeout=30
-)
-response.raise_for_status()
-
-groups = response.json()["result"]
-
-for group in groups:
-    print(group["name"], group["sys_id"])
-
-#/api/now/table/incident
-
-# COMMAND ----------
-
-response
+else:
+    show_interrupt(result)
