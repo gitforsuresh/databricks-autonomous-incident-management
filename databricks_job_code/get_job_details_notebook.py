@@ -270,74 +270,66 @@ def find_long_running_runs():
     return rows
 
 def reconcile_long_running_jobs():
-    """Update previously flagged long-running jobs that have finished."""
+    """Update long-running records after their runs reach a terminal state."""
 
-    # Retrieve currently active Databricks run IDs
-    active_run_ids = {
-        run.run_id
-        for run in w.jobs.list_runs(active_only=True)
-    }
-
-    # Retrieve previously detected long-running jobs
-    long_running_df = (
-        spark.table(TABLE)
-        .filter(
-            (F.col("run_status") == "LONG_RUNNING") &
-            (F.col("status") == "N")
-        )
+    long_running_df = spark.table(TABLE).filter(
+        (F.col("run_status") == "LONG_RUNNING") &
+        (F.col("status") == "N")
     )
 
-    long_running_runs = (
-        long_running_df
-        .select("run_id")
-        .distinct()
-        .collect()
-    )
+    run_ids = [
+        row["run_id"]
+        for row in long_running_df
+            .select("run_id")
+            .distinct()
+            .collect()
+    ]
 
-    for row in long_running_runs:
+    for run_id in run_ids:
 
-        run_id = row["run_id"]
+        try:
+            run = w.jobs.get_run(run_id=run_id)
 
-        if run_id not in active_run_ids:
+            if not run.state:
+                continue
 
-            try:
-                # Confirm the run has actually reached a terminal state
-                run = w.jobs.get_run(run_id=run_id)
+            lifecycle = run.state.life_cycle_state
 
-                if not run.state or not run.state.life_cycle_state:
-                    continue
+            if lifecycle is None:
+                continue
 
-                lifecycle = run.state.life_cycle_state.value
+            lifecycle_value = lifecycle.value
 
-                if lifecycle not in (
-                    "TERMINATED",
-                    "SKIPPED",
-                    "INTERNAL_ERROR"
-                ):
-                    continue
+            if lifecycle_value not in (
+                "TERMINATED",
+                "SKIPPED",
+                "INTERNAL_ERROR"
+            ):
+                continue
 
-                result_state = (
-                    run.state.result_state.value
-                    if run.state.result_state
-                    else "COMPLETED"
-                )
+            result_state = run.state.result_state
 
-                end_time = run.end_time
+            if result_state is not None:
+                final_status = result_state.value
+            else:
+                final_status = lifecycle_value
 
-                spark.sql(f"""
-                    UPDATE {TABLE}
-                    SET run_status = '{result_state}',
-                        end_time = {int(end_time) if end_time else 'NULL'}
-                    WHERE run_id = {int(run_id)}
-                      AND run_status = 'LONG_RUNNING'
-                """)
+            end_time = run.end_time
 
-                print(
-                    f"Run {run_id} finished with status {result_state}"
-                )
+            spark.sql(f"""
+                UPDATE {TABLE}
+                SET run_status = '{final_status}',
+                    end_time = {int(end_time) if end_time else 'NULL'}
+                WHERE run_id = {int(run_id)}
+                  AND run_status = 'LONG_RUNNING'
+            """)
 
-            except Exception as e:
-                print(f"Could not reconcile run {run_id}: {e}")
+            print(
+                f"Run {run_id} reconciled with status {final_status}"
+            )
+
+        except Exception as e:
+            print(f"Could not reconcile run {run_id}: {e}")
 
 def merge_rows(rows):
     """Append-only upsert on (run_id, task_key): inserts new rows and never
