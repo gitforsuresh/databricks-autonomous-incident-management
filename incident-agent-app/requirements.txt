@@ -1,4 +1,5 @@
 streamlit
 databricks-sdk
 langgraph
+langgraph-checkpoint-sqlite
 requests
