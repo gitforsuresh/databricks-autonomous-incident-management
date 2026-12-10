@@ -9,6 +9,10 @@
 #   "langgraph-checkpoint",
 # ]
 # ///
+# MAGIC %pip install langgraph
+
+# COMMAND ----------
+
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import interrupt, Command
 from langgraph.checkpoint.memory import InMemorySaver
@@ -40,6 +44,8 @@ class DatabricksState(TypedDict):
     recommendations: NotRequired[dict[str, str]]
 
     selected_jobs: NotRequired[list[dict[str, Any]]]
+
+    wants_incident: NotRequired[bool]
 
     human_approval: NotRequired[bool]
 
@@ -184,6 +190,21 @@ def get_job_details(state: DatabricksState):
 
 # COMMAND ----------
 
+def ask_incident(state: DatabricksState):
+    """Ask whether the user wants to create an incident after viewing failed jobs."""
+
+    decision = interrupt({
+        "type": "incident_question",
+        "question": "Would you like to create a ServiceNow incident?",
+        "options": ["yes", "no"]
+    })
+
+    return {
+        "wants_incident": str(decision).strip().lower() == "yes"
+    }
+
+# COMMAND ----------
+
 def get_long_running_jobs(state: DatabricksState):
 
     long_running_df = (
@@ -230,13 +251,35 @@ def select_jobs_for_incident(state: DatabricksState):
     selected = [job for job in jobs if job["job_name"].lower() in picked]
     return {"selected_jobs": selected}
 
+def ask_incident(state: DatabricksState):
+
+    decision = interrupt({
+        "type": "incident_question",
+        "question": "Would you like to create a ServiceNow incident?"
+    })
+
+    return {
+        "wants_incident": str(decision).strip().lower() in YES
+    }
+
+def route_incident_question(state: DatabricksState):
+
+    if state.get("wants_incident"):
+        return "select_jobs_for_incident"
+
+    return END
 
 def route_after_details(state: DatabricksState):
 
     question = state["question"].lower()
 
+    # User directly requested incident creation
     if "create" in question and "incident" in question:
         return "select_jobs_for_incident"
+
+    # User requested failed-job details
+    if "failed job" in question or "failed jobs" in question:
+        return "ask_incident"
 
     return END
 
@@ -514,6 +557,7 @@ def build_workflow():
     graph.add_node("welcome", welcome)
     graph.add_node("get_failed_jobs", get_failed_jobs)
     graph.add_node("get_job_details", get_job_details)
+    graph.add_node("ask_incident", ask_incident)
     graph.add_node("get_long_running_jobs", get_long_running_jobs)
     graph.add_node("select_jobs_for_incident", select_jobs_for_incident)
     graph.add_node("generate_recommendation", generate_recommendation)
@@ -555,13 +599,22 @@ def build_workflow():
 
     # Job details: Information request or incident creation
     graph.add_conditional_edges(
-        "get_job_details",
-        route_after_details,
-        {
-            "select_jobs_for_incident": "select_jobs_for_incident",
-            END: END
-        }
+    "get_job_details",
+    route_after_details,
+    {
+        "select_jobs_for_incident": "select_jobs_for_incident",
+        "ask_incident": "ask_incident",
+        END: END
+    }
     )
+    graph.add_conditional_edges(
+    "ask_incident",
+    route_incident_question,
+    {
+        "select_jobs_for_incident": "select_jobs_for_incident",
+        END: END
+    }
+)
 
     # Long-running jobs: Display results and finish
     graph.add_edge(
@@ -608,6 +661,7 @@ def build_workflow():
 
 
 workflow = build_workflow()
+workflow
 
 # COMMAND ----------
 

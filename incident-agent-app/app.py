@@ -20,7 +20,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-st.set_page_config(page_title="Incident Assistant", page_icon="🤖", layout="wide")
+st.set_page_config(page_title="AstraOps | Job Assistant", page_icon="🤖", layout="wide")
 TABLE = os.getenv("INCIDENT_TABLE", "workspace.default.job_error_details")
 WAREHOUSE_ID = os.getenv("DATABRICKS_WAREHOUSE_ID", "ee3f494974d1e899")
 SNOW_INSTANCE = os.getenv("SNOW_INSTANCE", "https://dev504296.service-now.com").rstrip("/")
@@ -54,7 +54,20 @@ h1,h2,h3 {letter-spacing:-.035em}
 .hero h2 {font-size:2.05rem;font-weight:650;margin:.4rem 0}
 .hero p {color:#b5b5b5}
 .job-name {font-size:1.1rem;font-weight:650}
-.muted {color:#b0b0b0;font-size:.85rem}
+ .muted {color:#b0b0b0;font-size:.85rem}
+.stApp {font-size:14px}
+.block-container {max-width:1050px;padding-top:3.8rem;padding-bottom:5rem}
+[data-testid="stChatMessage"] {padding:.3rem .15rem}
+[data-testid="stChatMessage"] p {font-size:14px;line-height:1.5;margin-bottom:.4rem}
+[data-testid="stChatMessage"] h3 {font-size:18px}
+.stButton>button {font-size:13px;min-height:34px;padding:.3rem .65rem}
+[data-testid="stSidebar"] button {font-size:12px!important}
+[data-testid="stCaptionContainer"] p {font-size:12px!important}
+.job-name {font-size:16px;font-weight:650}
+.hero h2 {font-size:27px}
+.hero p {font-size:14px}
+.action-title {font-size:12px;font-weight:650;color:#a7b7b2;letter-spacing:.05em}
+
 </style>""", unsafe_allow_html=True)
 
 
@@ -123,6 +136,15 @@ def open_chat(cid):
             if isinstance(intr.value, dict):
                 ss.pending = intr.value.get("type")
                 break
+
+
+def delete_chat(cid):
+    conn, _ = backend()
+    conn.execute("DELETE FROM chats WHERE id=?", (cid,))
+    conn.commit()
+    # Conversation is removed from the sidebar; checkpoint data is retained until cleanup.
+    if cid == st.session_state.chat_id:
+        fresh_chat()
 
 
 def add(role, kind, **kwargs):
@@ -256,6 +278,7 @@ class State(TypedDict):
     created: NotRequired[dict[str, dict[str, str]]]
     errors: NotRequired[dict[str, str]]
     update_errors: NotRequired[list[str]]
+    wants_incident: NotRequired[bool]
 
 
 def fetch_failed(state: State):
@@ -274,7 +297,19 @@ def route_start(state: State):
 
 
 def route_failed(state: State):
-    return "select_jobs" if state["action"] == "incident" and state.get("jobs") else END
+    if not state.get("jobs"):
+        return END
+    return "select_jobs" if state["action"] == "incident" else "ask_incident"
+
+
+def ask_incident(state: State):
+    decision = interrupt({"type": "incident_question", "jobs": state.get("jobs") or [],
+                          "question": "Would you like to create a ServiceNow incident?"})
+    return {"wants_incident": str(decision).strip().lower() in YES}
+
+
+def route_incident_question(state: State):
+    return "select_jobs" if state.get("wants_incident") else END
 
 
 def select_jobs(state: State):
@@ -347,13 +382,16 @@ def build_graph(saver):
     graph = StateGraph(State)
     for name, node in [
         ("fetch_failed", fetch_failed), ("fetch_long", fetch_long),
-        ("select_jobs", select_jobs), ("make_notes", make_notes),
+        ("ask_incident", ask_incident), ("select_jobs", select_jobs), ("make_notes", make_notes),
         ("approve", approve), ("create_incidents", create_incidents),
         ("update_tracking", update_tracking),
     ]:
         graph.add_node(name, node)
     graph.add_conditional_edges(START, route_start, {"fetch_failed": "fetch_failed", "fetch_long": "fetch_long"})
-    graph.add_conditional_edges("fetch_failed", route_failed, {"select_jobs": "select_jobs", END: END})
+    graph.add_conditional_edges("fetch_failed", route_failed,
+                                {"select_jobs": "select_jobs", "ask_incident": "ask_incident", END: END})
+    graph.add_conditional_edges("ask_incident", route_incident_question,
+                                {"select_jobs": "select_jobs", END: END})
     graph.add_edge("fetch_long", END)
     graph.add_conditional_edges("select_jobs", route_selection, {"make_notes": "make_notes", END: END})
     graph.add_edge("make_notes", "approve")
@@ -387,7 +425,10 @@ def execute(payload):
             progress.update(label="Ready" if intr else "Complete", state="complete", expanded=False)
         state = graph.get_state(config).values
         st.session_state.pending = None
-        if intr and intr.get("type") == "selection":
+        if intr and intr.get("type") == "incident_question":
+            add("assistant", "incident_question", jobs=intr["jobs"], text=intr["question"])
+            st.session_state.pending = "incident_question"
+        elif intr and intr.get("type") == "selection":
             add("assistant", "selection", jobs=intr["jobs"], text="Select the jobs you want to raise incidents for.")
             st.session_state.pending = "selection"
         elif intr and intr.get("type") == "approval":
@@ -396,6 +437,8 @@ def execute(payload):
         elif "created" in state:
             add("assistant", "results", created=state.get("created") or {},
                 errors=state.get("errors") or {}, update_errors=state.get("update_errors") or [])
+        elif state.get("action") == "failed" and state.get("wants_incident") is False:
+            add("assistant", "text", text="Okay, no incident will be created. You can continue reviewing the jobs above.")
         elif state.get("action") == "failed":
             add("assistant", "failed", jobs=state.get("jobs") or [])
         elif state.get("action") == "long":
@@ -501,7 +544,20 @@ def render(msg, index, last):
     # Use a supported emoji, not the non-emoji star glyph that caused the previous error.
     with st.chat_message("assistant", avatar="🤖"):
         kind = msg["kind"]
-        if kind == "selection":
+        if kind == "incident_question":
+            st.markdown(f"### Failed jobs\nFound **{len(msg['jobs'])}** pending job(s).")
+            for job in msg["jobs"]:
+                job_card(job, f"review_{index}")
+            st.markdown("**Would you like to create a ServiceNow incident for any of these jobs?**")
+            if last and st.session_state.pending == "incident_question":
+                a, b = st.columns(2)
+                with a:
+                    if st.button("Yes, select jobs", key=f"incident_yes_{index}", type="primary", use_container_width=True):
+                        st.session_state.queued = Command(resume="yes")
+                with b:
+                    if st.button("Not now", key=f"incident_no_{index}", use_container_width=True):
+                        st.session_state.queued = Command(resume="no")
+        elif kind == "selection":
             st.markdown(msg["text"])
             for job in msg["jobs"]:
                 job_card(job, f"select_{index}", selectable=last and st.session_state.pending == "selection")
@@ -555,34 +611,70 @@ if "chat_id" not in st.session_state:
     fresh_chat()
 
 with st.sidebar:
-    st.markdown("<div class='brand'><span>✦</span> Incident Assistant</div>", unsafe_allow_html=True)
+    st.markdown("<div class='brand'><span>✦</span> AstraOps Assistant</div>", unsafe_allow_html=True)
     if st.button("＋ New chat", use_container_width=True):
         fresh_chat()
         st.rerun()
     st.divider()
+    st.caption("QUICK ACTIONS")
+    for action, label in [("failed", "🔴 Failed jobs"), ("long", "⏳ Long-running"),
+                          ("incident", "🛠️ Create incident")]:
+        if st.button(label, key=f"sidebar_{action}", use_container_width=True,
+                     disabled=bool(st.session_state.pending)):
+            start_action(action)
+    st.divider()
     st.caption("RECENT CHATS")
     conn, _ = backend()
-    for cid, title in conn.execute("SELECT id,title FROM chats ORDER BY updated DESC LIMIT 40"):
-        if st.button(("● " if cid == st.session_state.chat_id else "") + title,
-                     key=f"history_{cid}", disabled=cid == st.session_state.chat_id,
-                     use_container_width=True):
-            open_chat(cid)
-            st.rerun()
+    for cid, title in conn.execute("SELECT id,title FROM chats ORDER BY updated DESC LIMIT 40").fetchall():
+        left, right = st.columns([5, 1])
+        with left:
+            if st.button(("● " if cid == st.session_state.chat_id else "") + title,
+                         key=f"history_{cid}", disabled=cid == st.session_state.chat_id,
+                         use_container_width=True):
+                open_chat(cid)
+                st.rerun()
+        with right:
+            if st.button("🗑", key=f"delete_{cid}", help="Delete this conversation"):
+                st.session_state.confirm_delete = cid
+    if st.session_state.get("confirm_delete"):
+        st.warning("Delete this conversation? This cannot be undone.")
+        a, b = st.columns(2)
+        with a:
+            if st.button("Delete", type="primary", use_container_width=True):
+                delete_chat(st.session_state.confirm_delete)
+                st.session_state.confirm_delete = None
+                st.rerun()
+        with b:
+            if st.button("Cancel", use_container_width=True):
+                st.session_state.confirm_delete = None
+                st.rerun()
 
-st.markdown("<div class='brand'><span>✦</span> Incident Assistant</div>", unsafe_allow_html=True)
-if not st.session_state.messages:
-    st.markdown("""<div class='hero'><h2>What can I help you with?</h2>
-    <p>Review failed jobs, check long-running runs, or create an incident.</p></div>""", unsafe_allow_html=True)
-    a, b, c = st.columns(3)
-    with a:
-        if st.button("🔴 Failed job details", use_container_width=True):
+
+st.markdown("<div class='brand'><span>✦</span> AstraOps Assistant</div>", unsafe_allow_html=True)
+st.markdown("<div class='action-title'>ASTRAOPS · JOB MONITORING & INCIDENTS</div>", unsafe_allow_html=True)
+a, b, c = st.columns(3)
+with a:
+    if st.button("🔴 Failed jobs", key="action_failed", use_container_width=True):
+        if st.session_state.pending:
+            st.warning("Finish or cancel the current decision first.")
+        else:
             start_action("failed")
-    with b:
-        if st.button("⏳ Long-running jobs", use_container_width=True):
+with b:
+    if st.button("⏳ Long-running", key="action_long", use_container_width=True):
+        if st.session_state.pending:
+            st.warning("Finish or cancel the current decision first.")
+        else:
             start_action("long")
-    with c:
-        if st.button("🛠️ Create an incident", use_container_width=True):
+with c:
+    if st.button("🛠️ Create incident", key="action_incident", use_container_width=True):
+        if st.session_state.pending:
+            st.warning("Finish or cancel the current decision first.")
+        else:
             start_action("incident")
+
+if not st.session_state.messages:
+    st.markdown("""<div class='hero'><h2>How can I help with your jobs today?</h2>
+    <p>Review failed jobs, check long-running runs, or create an incident.</p></div>""", unsafe_allow_html=True)
 else:
     for index, message in enumerate(st.session_state.messages):
         render(message, index, index == len(st.session_state.messages) - 1)
@@ -591,7 +683,7 @@ prompt = st.chat_input("Message Incident Assistant…")
 if prompt:
     text = prompt.strip()
     lower = text.lower()
-    if st.session_state.pending == "approval":
+    if st.session_state.pending in ("approval", "incident_question"):
         if lower in YES | NO:
             add("user", "text", text=text)
             st.session_state.queued = Command(resume="yes" if lower in YES else "no")

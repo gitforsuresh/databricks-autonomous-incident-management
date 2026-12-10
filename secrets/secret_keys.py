@@ -1,4 +1,26 @@
-github_app_id = dbutils.secrets.get("github_details", "username")
-github_app_key = dbutils.secrets.get("github_details", "password")
-snow_app_id = dbutils.secrets.get("snow_details", "username")
-snow_app_key = dbutils.secrets.get("snow_details", "password")
+from databricks.sdk import WorkspaceClient
+
+# Initialize Databricks SDK
+w = WorkspaceClient()
+
+# GitHub credentials
+github_app_id = w.dbutils.secrets.get(
+    scope="github_details",
+    key="username"
+)
+
+github_app_key = w.dbutils.secrets.get(
+    scope="github_details",
+    key="password"
+)
+
+# ServiceNow credentials
+snow_app_id = w.dbutils.secrets.get(
+    scope="snow_details",
+    key="username"
+)
+
+snow_app_key = w.dbutils.secrets.get(
+    scope="snow_details",
+    key="password"
+)
