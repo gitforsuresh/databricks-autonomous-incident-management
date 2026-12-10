@@ -9,10 +9,6 @@
 #   "langgraph-checkpoint",
 # ]
 # ///
-# MAGIC %pip install langgraph
-
-# COMMAND ----------
-
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import interrupt, Command
 from langgraph.checkpoint.memory import InMemorySaver
