@@ -147,6 +147,12 @@ def get_failed_jobs(state: DatabricksState):
         d["error_message"] = _ANSI_RE.sub("", d.get("error_message") or "")
         d["error_trace"] = _ANSI_RE.sub("", d.get("error_trace") or "")
         jobs.append(d)
+    if not jobs:
+        return {
+            "data": [],
+            "answer": "No failed Databricks jobs found."
+        }
+
     return {"data": jobs}
 
 # COMMAND ----------

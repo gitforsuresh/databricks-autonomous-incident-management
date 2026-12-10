@@ -1,6 +1,5 @@
-langchain
-langchain_community
-langchain-openai
-langchain-groq
-python
-langchain-google-genai
+streamlit
+databricks-sdk
+langgraph
+langgraph-checkpoint-sqlite
+requests
