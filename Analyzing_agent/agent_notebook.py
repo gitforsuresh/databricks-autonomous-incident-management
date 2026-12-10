@@ -218,12 +218,20 @@ def select_jobs_for_incident(state: DatabricksState):
 
 def route_after_details(state: DatabricksState):
 
-    if wants_job_listing(state["question"]):
+    question = state["question"].lower()
+
+    if "create" in question and "incident" in question:
         return "select_jobs_for_incident"
 
     return END
 
+def route_after_fetch(state: DatabricksState):
 
+    if not state.get("data"):
+        return END
+
+    return "get_job_details"
+    
 def route_after_selection(state: DatabricksState):
 
     if state.get("selected_jobs"):
@@ -471,7 +479,8 @@ def update_table_node(state: DatabricksState):
         )
 
     return {
-        "table_updated": True
+    "table_updated": True,
+    "updated_job_ids": list(incident_map.keys())
     }
 
 # COMMAND ----------
@@ -498,7 +507,14 @@ def build_workflow():
     )
     graph.add_edge("welcome", "get_failed_jobs")
 
-    graph.add_edge("get_failed_jobs", "get_job_details")
+    graph.add_conditional_edges(
+    "get_failed_jobs",
+    route_after_fetch,
+    {
+        "get_job_details": "get_job_details",
+        END: END
+    }
+)
 
     # after the failed-jobs listing, ask which job names to raise incidents
     # for; any other question continues to the recommendation as before
