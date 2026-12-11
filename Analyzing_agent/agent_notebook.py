@@ -134,12 +134,13 @@ def get_failed_jobs(state: DatabricksState):
     _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
     error_df = (
-        spark.read.table("job_error_details")
-        .filter(
-            (F.col("run_status") == "FAILED") &
-            (F.col("status") == "N")
-        )
-    )
+    spark.read.table("job_error_details")
+    .filter(
+        (F.col("run_status") == "FAILED") &
+        (F.col("status") == "N") &
+        (F.col("task_key") != "long_running")
+    ))
+
 
     # a job can fail repeatedly with different errors -> gather them per job_id
     per_job = error_df.groupBy("job_id").agg(
@@ -204,6 +205,15 @@ def get_job_details(state: DatabricksState):
 
     return {"answer": str(answer)}
 
+def analysis_failed(state: DatabricksState):
+
+    errors = state.get("analysis_errors", {})
+
+    return {
+        "incident_status": "Incident creation stopped because Claude analysis failed.",
+        "recommendation": str(errors)
+    }
+
 # COMMAND ----------
 
 def ask_incident(state: DatabricksState):
@@ -262,56 +272,6 @@ def ask_claude_recommendation(state: DatabricksState):
 
 # COMMAND ----------
 
-def analyze_with_claude_node(state: DatabricksState):
-    """Generate Claude recommendations for retrieved Databricks jobs."""
-
-    jobs = state.get("selected_jobs")
-
-    if jobs is None:
-        jobs = state.get("data") or []
-
-    recommendations = {}
-    errors = {}
-
-    for job in jobs:
-
-        job_id = str(job["job_id"])
-
-        try:
-            result = analyze_with_claude(
-                job=job,
-                max_rounds=6,
-                max_calls=12
-            )
-
-            recommendations[job_id] = result["analysis"]
-
-        except Exception as exc:
-            errors[job_id] = str(exc)
-
-    combined = "\n\n".join(
-        f"Job ID: {job_id}\n\n{analysis}"
-        for job_id, analysis in recommendations.items()
-    )
-
-    if errors:
-        combined += "\n\nAnalysis failures:\n" + "\n".join(
-            f"Job {job_id}: {error}"
-            for job_id, error in errors.items()
-        )
-
-    return {
-        "claude_recommendations": recommendations,
-        "recommendations": recommendations,
-        "recommendation": combined,
-        "claude_status": (
-            f"Analyzed {len(recommendations)} job(s). "
-            f"Failed: {len(errors)}."
-        )
-    }
-
-# COMMAND ----------
-
 # DBTITLE 1,Job selection interrupt + routes
 def select_jobs_for_incident(state: DatabricksState):
     """After listing the failed jobs, ask the user which job names to
@@ -336,16 +296,6 @@ def select_jobs_for_incident(state: DatabricksState):
     selected = [job for job in jobs if job["job_name"].lower() in picked]
     return {"selected_jobs": selected}
 
-def ask_incident(state: DatabricksState):
-
-    decision = interrupt({
-        "type": "incident_question",
-        "question": "Would you like to create a ServiceNow incident?"
-    })
-
-    return {
-        "wants_incident": str(decision).strip().lower() in YES
-    }
 
 def route_claude_decision(state: DatabricksState):
 
@@ -373,6 +323,13 @@ def route_incident_question(state: DatabricksState):
         return "select_jobs_for_incident"
 
     return END
+
+def route_after_recommendation(state: DatabricksState):
+
+    if state.get("recommendations"):
+        return "human_approval"
+
+    return "analysis_failed"
 
 def route_after_details(state: DatabricksState):
 
@@ -673,6 +630,7 @@ def build_workflow():
     graph.add_node("get_failed_jobs", get_failed_jobs)
     graph.add_node("get_job_details", get_job_details)
     graph.add_node("ask_incident", ask_incident)
+    graph.add_node("analysis_failed",analysis_failed)
     graph.add_node("get_long_running_jobs", get_long_running_jobs)
     graph.add_node("select_jobs_for_incident", select_jobs_for_incident)
     graph.add_node("generate_recommendation", generate_recommendation)
@@ -748,10 +706,16 @@ def build_workflow():
     )
 
     # Generate recommendations and request approval
-    graph.add_edge(
-        "generate_recommendation",
-        "human_approval"
-    )
+    graph.add_conditional_edges(
+    "generate_recommendation",
+    route_after_recommendation,
+    {
+        "human_approval": "human_approval",
+        "analysis_failed": "analysis_failed"
+    })
+        
+
+graph.add_edge("analysis_failed", END)
 
     # Human approval routing
     graph.add_conditional_edges(
