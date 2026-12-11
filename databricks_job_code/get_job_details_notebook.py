@@ -408,3 +408,8 @@ if __name__ == "__main__":
             "ingested_at"
         )
     )
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC select * from job_error_details

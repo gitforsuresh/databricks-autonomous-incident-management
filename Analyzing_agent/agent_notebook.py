@@ -7,6 +7,7 @@
 #   "langgraph-prebuilt",
 #   "langgraph-sdk",
 #   "langgraph-checkpoint",
+#   "anthropic",
 # ]
 # ///
 from langgraph.graph import StateGraph, START, END
@@ -16,11 +17,17 @@ from typing import TypedDict, NotRequired, Any
 from pyspark.sql import functions as F
 from pyspark.sql import Window
 import re
-from tools.agent_tools import create_servicenow_incident
+from tools.snow_tools import create_servicenow_incident
+from tools.github_tools import list_github_files,read_github_file,search_github_files,get_recent_commits,get_commit_details
+from tools.claude_tools import analyze_with_claude
 import uuid
-
-
-
+github_tools = [
+    list_github_files,
+    read_github_file,
+    search_github_files,
+    get_recent_commits,
+    get_commit_details
+]
 
 # COMMAND ----------
 
