@@ -41,12 +41,22 @@ class DatabricksState(TypedDict):
     answer: NotRequired[str]
 
     updated_job_ids: NotRequired[list[str]]
+
+    analysis_errors: NotRequired[dict[str, str]]
     
     recommendation: NotRequired[str]
 
     recommendations: NotRequired[dict[str, str]]
 
     selected_jobs: NotRequired[list[dict[str, Any]]]
+
+    wants_claude: NotRequired[bool]
+
+    claude_recommendations: NotRequired[dict[str, str]]
+
+    claude_status: NotRequired[str]
+
+    analysis_source: NotRequired[str]
 
     wants_incident: NotRequired[bool]
 
@@ -162,7 +172,10 @@ def get_failed_jobs(state: DatabricksState):
             "answer": "No failed Databricks jobs found."
         }
 
-    return {"data": jobs}
+    return {
+    "data": jobs,
+    "analysis_source": "failed"
+    }
 
 # COMMAND ----------
 
@@ -224,8 +237,77 @@ def get_long_running_jobs(state: DatabricksState):
     ]
 
     return {
-        "data": jobs,
-        "answer": str(jobs) if jobs else "No long-running jobs found."
+    "data": jobs,
+    "answer": str(jobs) if jobs else "No long-running jobs found.",
+    "analysis_source": "long_running"
+    }
+
+# COMMAND ----------
+
+def ask_claude_recommendation(state: DatabricksState):
+    """Ask whether the user wants Claude to analyze the retrieved jobs."""
+
+    decision = interrupt({
+        "type": "claude_recommendation",
+        "question": (
+            "Would you like Claude to analyze these jobs "
+            "and provide root-cause findings and recommendations?"
+        ),
+        "options": ["yes", "no"]
+    })
+
+    return {
+        "wants_claude": str(decision).strip().lower() == "yes"
+    }
+
+# COMMAND ----------
+
+def analyze_with_claude_node(state: DatabricksState):
+    """Generate Claude recommendations for retrieved Databricks jobs."""
+
+    jobs = state.get("selected_jobs")
+
+    if jobs is None:
+        jobs = state.get("data") or []
+
+    recommendations = {}
+    errors = {}
+
+    for job in jobs:
+
+        job_id = str(job["job_id"])
+
+        try:
+            result = analyze_with_claude(
+                job=job,
+                max_rounds=6,
+                max_calls=12
+            )
+
+            recommendations[job_id] = result["analysis"]
+
+        except Exception as exc:
+            errors[job_id] = str(exc)
+
+    combined = "\n\n".join(
+        f"Job ID: {job_id}\n\n{analysis}"
+        for job_id, analysis in recommendations.items()
+    )
+
+    if errors:
+        combined += "\n\nAnalysis failures:\n" + "\n".join(
+            f"Job {job_id}: {error}"
+            for job_id, error in errors.items()
+        )
+
+    return {
+        "claude_recommendations": recommendations,
+        "recommendations": recommendations,
+        "recommendation": combined,
+        "claude_status": (
+            f"Analyzed {len(recommendations)} job(s). "
+            f"Failed: {len(errors)}."
+        )
     }
 
 # COMMAND ----------
@@ -265,6 +347,26 @@ def ask_incident(state: DatabricksState):
         "wants_incident": str(decision).strip().lower() in YES
     }
 
+def route_claude_decision(state: DatabricksState):
+
+    if state.get("wants_claude"):
+        return "analyze_with_claude"
+
+    return "skip_claude"
+
+def skip_claude(state: DatabricksState):
+
+    return {
+        "claude_status": "Claude analysis skipped by user"
+    }
+
+def route_after_claude(state: DatabricksState):
+
+    if state.get("analysis_source") == "long_running":
+        return END
+
+    return "ask_incident"
+    
 def route_incident_question(state: DatabricksState):
 
     if state.get("wants_incident"):
@@ -304,56 +406,46 @@ def route_after_selection(state: DatabricksState):
 
 # DBTITLE 1,generate_recommendation (selected jobs)
 def generate_recommendation(state: DatabricksState):
+    """Analyze only user-selected failed jobs using Claude."""
 
-    jobs = state.get("selected_jobs")
-
-    if jobs is None:
-        jobs = state.get("data", [])
+    jobs = state.get("selected_jobs") or []
 
     recommendations = {}
+    analysis_errors = {}
 
     for job in jobs:
 
-        jid = str(job["job_id"])
+        job_id = str(job["job_id"])
 
-        errors = job.get("error_messages") or [
-            job.get("error_message", "")
-        ]
-
-        notes = []
-
-        for error in errors:
-
-            error = str(error or "")
-
-            if "NameError" in error:
-                suggestion = "Check whether the variable is defined."
-
-            elif "SyntaxError" in error:
-                suggestion = "Check Python syntax and missing colons."
-
-            elif "timeout" in error.lower():
-                suggestion = "Review execution time and timeout configuration."
-
-            else:
-                suggestion = "Review the error trace."
-
-            notes.append(
-                f"Error: {error}\n"
-                f"Suggestion: {suggestion}"
+        try:
+            result = analyze_with_claude(
+                job=job,
+                max_rounds=6,
+                max_calls=12
             )
 
-        recommendations[jid] = (
-            f"Job: {job['job_name']}\n"
-            f"Task: {job.get('task_key', '')}\n\n"
-            + "\n\n".join(notes)
-        )
+            analysis = result.get("analysis", "")
+
+            if not result.get("complete") or not analysis.strip():
+                raise RuntimeError(
+                    "Claude did not complete the investigation."
+                )
+
+            recommendations[job_id] = analysis
+
+        except Exception as exc:
+
+            analysis_errors[job_id] = str(exc)
+
+    combined = "\n\n".join(
+        f"Job: {job_id}\n\n{analysis}"
+        for job_id, analysis in recommendations.items()
+    )
 
     return {
         "recommendations": recommendations,
-        "recommendation": "\n\n".join(
-            recommendations.values()
-        )
+        "recommendation": combined,
+        "analysis_errors": analysis_errors
     }
 
 # COMMAND ----------
@@ -390,6 +482,7 @@ def create_incident_node(state: DatabricksState):
         jobs = state.get("data", [])
 
     recommendations = state.get("recommendations", {})
+    analysis_errors = state.get("analysis_errors", {})
 
     created = []
 
@@ -400,6 +493,27 @@ def create_incident_node(state: DatabricksState):
     for job in jobs:
 
         jid = str(job["job_id"])
+
+        # NEW: Skip incident creation if Claude analysis failed
+        if jid in analysis_errors:
+
+            incident_errors[jid] = (
+                "Claude analysis failed: "
+                + analysis_errors[jid]
+            )
+
+            continue
+
+        # NEW: Ensure Claude returned a recommendation
+        recommendation = recommendations.get(jid, "")
+
+        if not recommendation.strip():
+
+            incident_errors[jid] = (
+                "No Claude recommendation available."
+            )
+
+            continue
 
         try:
 
@@ -421,12 +535,10 @@ def create_incident_node(state: DatabricksState):
                 ),
 
                 "work_notes": (
-                    "Rule-Based Troubleshooting Recommendations\n\n"
-                    + recommendations.get(
-                        jid,
-                        "No recommendation available."
-                    )
-                    + "\n\nPlease validate before implementation."
+                    "Claude AI - Root Cause Analysis and Recommendations\n\n"
+                    + recommendation
+                    + "\n\nAI-generated findings. "
+                      "Please validate before implementing changes."
                 )
 
             })
