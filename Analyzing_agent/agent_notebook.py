@@ -553,19 +553,18 @@ def skip_incident(state: DatabricksState):
 # COMMAND ----------
 
 # DBTITLE 1,update_table node (status P/S + incident_no + actioned_at)
+from delta.tables import DeltaTable
+
+INCIDENTS_TABLE = "job_error_details"
+
+
 def update_table_node(state: DatabricksState):
     """
-    Update the tracking table for selected failed jobs.
+    Update only the failed task runs retrieved for selected jobs.
 
-    P = Incident successfully created
-    S = Incident creation skipped by user
-    N = Not yet processed
-
-    Only failed runs retrieved during the current workflow
-    are updated.
-
-    One ServiceNow incident number is assigned to all
-    retrieved failed runs belonging to the same job.
+    P = Incident created
+    S = Incident skipped
+    N = Pending
     """
 
     jobs = state.get("selected_jobs") or []
@@ -576,10 +575,7 @@ def update_table_node(state: DatabricksState):
             "updated_job_ids": []
         }
 
-    dt = DeltaTable.forName(
-        spark,
-        INCIDENTS_TABLE
-    )
+    dt = DeltaTable.forName(spark, INCIDENTS_TABLE)
 
     incident_map = state.get("incident_map") or {}
 
@@ -589,23 +585,16 @@ def update_table_node(state: DatabricksState):
 
         jid = str(job["job_id"])
 
-        # Get all failed task run IDs retrieved for this job
-        run_ids = job.get("run_ids") or []
-
         run_ids = [
             int(run_id)
-            for run_id in run_ids
+            for run_id in (job.get("run_ids") or [])
             if run_id is not None
         ]
 
         if not run_ids:
-            print(
-                f"No failed run IDs found for job {jid}. "
-                "Skipping tracking update."
-            )
+            print(f"No run IDs available for job {jid}")
             continue
 
-        # Update only the retrieved failed runs
         condition = (
             (F.col("job_id") == int(jid))
             & (F.col("run_id").isin(run_ids))
@@ -618,14 +607,11 @@ def update_table_node(state: DatabricksState):
 
             incident_number = incident_map.get(jid)
 
-            # Do not mark as processed if incident creation failed
             if not incident_number:
-
                 print(
-                    f"Incident creation failed for job {jid}. "
-                    "Tracking records remain pending."
+                    f"Job {jid}: Incident creation unsuccessful. "
+                    "Keeping records pending."
                 )
-
                 continue
 
             dt.update(
@@ -640,8 +626,31 @@ def update_table_node(state: DatabricksState):
             updated_job_ids.append(jid)
 
             print(
-                f"Job {jid}: Retrieved failed runs "
-                f"{run_ids}
+                f"Job {jid}: Runs {run_ids} processed. "
+                f"Incident: {incident_number}"
+            )
+
+        else:
+
+            dt.update(
+                condition=condition,
+                set={
+                    "status": F.lit("S"),
+                    "incident_no": F.lit("incident_skipped"),
+                    "actioned_at": F.current_timestamp()
+                }
+            )
+
+            updated_job_ids.append(jid)
+
+            print(
+                f"Job {jid}: Runs {run_ids} marked as skipped."
+            )
+
+    return {
+        "table_updated": bool(updated_job_ids),
+        "updated_job_ids": updated_job_ids
+    }
 
 # COMMAND ----------
 
