@@ -13,10 +13,10 @@ from datetime import datetime, timezone
 from typing import Any, NotRequired, TypedDict
 from urllib.parse import urlparse
 
-import requests
+import streamlit as st
 from anthropic import Anthropic
 from tools.claude_tools import analyze_with_claude
-import streamlit as st
+from tools.snow_tools import create_servicenow_incident
 from databricks.sdk import WorkspaceClient
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
@@ -237,11 +237,8 @@ def notes_for(job):
 
 
 def create_incident(job, notes):
-    client = WorkspaceClient()
-    username = client.dbutils.secrets.get(SNOW_SCOPE, "username")
-    password = client.dbutils.secrets.get(SNOW_SCOPE, "password")
-    if not username or not password:
-        raise RuntimeError("ServiceNow credentials not available")
+    """Submit the incident via the shared snow_tools tool; credentials and the
+    instance URL are resolved inside the tool at call time."""
     details = [
         f"Job: {job['job_name']} (ID {job['job_id']})",
         f"Failed parent runs: {', '.join(job['runs'])}",
@@ -255,19 +252,12 @@ def create_incident(job, notes):
             f"Error: {failure['error_message'][:4000]}",
             f"Trace: {failure['error_trace'][:4000]}", "",
         ])
-    response = requests.post(
-        f"{SNOW_INSTANCE}/api/now/table/incident",
-        auth=(username, password),
-        headers={"Content-Type": "application/json", "Accept": "application/json"},
-        json={
-            "short_description": f"Databricks job failed: {job['job_name']}"[:160],
-            "description": "\n".join(details),
-            "work_notes": "Claude AI root-cause analysis and recommendations:\n\n" + notes
-                          + "\n\nPlease validate before implementing.",
-            "impact": "3", "urgency": "3",
-        }, timeout=30)
-    response.raise_for_status()
-    result = response.json()["result"]
+    result = create_servicenow_incident.invoke({
+        "short_description": f"Databricks job failed: {job['job_name']}"[:160],
+        "description": "\n".join(details),
+        "work_notes": "Claude AI root-cause analysis and recommendations:\n\n" + notes
+                      + "\n\nPlease validate before implementing.",
+    })
     return {"number": result["number"], "sys_id": result["sys_id"]}
 
 
