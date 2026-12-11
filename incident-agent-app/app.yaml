@@ -7,3 +7,5 @@ env:
     value: 'ee3f494974d1e899'
   - name: STREAMLIT_GATHER_USAGE_STATS
     value: 'false'
+  - name: ANTHROPIC_MODEL
+    value: 'claude-sonnet-5-5'

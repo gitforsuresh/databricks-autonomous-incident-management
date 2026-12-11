@@ -378,7 +378,7 @@ def analyze_long(state: State):
     if not jobs:
         return {"long_analysis": "No long-running jobs found."}
     client = WorkspaceClient()
-    key = client.dbutils.secrets.get("anthropic_details", "api_key")
+    key = client.dbutils.secrets.get("anthropic", "claude_key")
     model = os.getenv("ANTHROPIC_MODEL")
     if not model:
         raise ValueError("ANTHROPIC_MODEL must be configured")
