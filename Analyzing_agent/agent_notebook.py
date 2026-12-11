@@ -144,8 +144,9 @@ def get_failed_jobs(state: DatabricksState):
 
     # a job can fail repeatedly with different errors -> gather them per job_id
     per_job = error_df.groupBy("job_id").agg(
-        F.collect_set("error_message").alias("error_messages"),
-        F.countDistinct("run_id").alias("failed_run_count"),
+    F.collect_set("error_message").alias("error_messages"),
+    F.collect_set("run_id").alias("run_ids"),
+    F.countDistinct("run_id").alias("failed_run_count")
     )
 
     # row_number is deterministic here because the ordering is explicit:
@@ -398,6 +399,17 @@ def generate_recommendation(state: DatabricksState):
         f"Job: {job_id}\n\n{analysis}"
         for job_id, analysis in recommendations.items()
     )
+    if analysis_errors:
+
+        combined += "\n\nClaude Analysis Failures:\n"
+
+        for job_id, error in analysis_errors.items():
+
+            combined += (
+                f"\nJob ID: {job_id}\n"
+                f"Error: {error}\n"
+                "Incident creation will be skipped for this job.\n"
+            )
 
     return {
         "recommendations": recommendations,
@@ -541,17 +553,22 @@ def skip_incident(state: DatabricksState):
 # COMMAND ----------
 
 # DBTITLE 1,update_table node (status P/S + incident_no + actioned_at)
-from delta.tables import DeltaTable
-
-INCIDENTS_TABLE = "job_error_details"
-
-
 def update_table_node(state: DatabricksState):
+    """
+    Update the tracking table for selected failed jobs.
 
-    jobs = state.get("selected_jobs")
+    P = Incident successfully created
+    S = Incident creation skipped by user
+    N = Not yet processed
 
-    if jobs is None:
-        jobs = state.get("data", [])
+    Only failed runs retrieved during the current workflow
+    are updated.
+
+    One ServiceNow incident number is assigned to all
+    retrieved failed runs belonging to the same job.
+    """
+
+    jobs = state.get("selected_jobs") or []
 
     if not jobs:
         return {
@@ -559,28 +576,60 @@ def update_table_node(state: DatabricksState):
             "updated_job_ids": []
         }
 
-    dt = DeltaTable.forName(spark, INCIDENTS_TABLE)
+    dt = DeltaTable.forName(
+        spark,
+        INCIDENTS_TABLE
+    )
 
-    incident_map = state.get("incident_map", {})
+    incident_map = state.get("incident_map") or {}
 
     updated_job_ids = []
 
-    if state.get("human_approval"):
+    for job in jobs:
 
-        for job in jobs:
+        jid = str(job["job_id"])
 
-            jid = str(job["job_id"])
+        # Get all failed task run IDs retrieved for this job
+        run_ids = job.get("run_ids") or []
+
+        run_ids = [
+            int(run_id)
+            for run_id in run_ids
+            if run_id is not None
+        ]
+
+        if not run_ids:
+            print(
+                f"No failed run IDs found for job {jid}. "
+                "Skipping tracking update."
+            )
+            continue
+
+        # Update only the retrieved failed runs
+        condition = (
+            (F.col("job_id") == int(jid))
+            & (F.col("run_id").isin(run_ids))
+            & (F.col("run_status") == "FAILED")
+            & (F.col("status") == "N")
+            & (F.col("task_key") != "long_running")
+        )
+
+        if state.get("human_approval"):
 
             incident_number = incident_map.get(jid)
 
+            # Do not mark as processed if incident creation failed
             if not incident_number:
+
+                print(
+                    f"Incident creation failed for job {jid}. "
+                    "Tracking records remain pending."
+                )
+
                 continue
 
             dt.update(
-                condition=(
-                    (F.col("job_id") == int(jid))
-                    & (F.col("status") == "N")
-                ),
+                condition=condition,
                 set={
                     "status": F.lit("P"),
                     "incident_no": F.lit(incident_number),
@@ -590,33 +639,9 @@ def update_table_node(state: DatabricksState):
 
             updated_job_ids.append(jid)
 
-    else:
-
-        job_ids = [
-            int(job["job_id"])
-            for job in jobs
-        ]
-
-        dt.update(
-            condition=(
-                F.col("job_id").isin(job_ids)
-                & (F.col("status") == "N")
-            ),
-            set={
-                "status": F.lit("S"),
-                "incident_no": F.lit("incident_skipped"),
-                "actioned_at": F.current_timestamp()
-            }
-        )
-
-        updated_job_ids = [
-            str(job_id) for job_id in job_ids
-        ]
-
-    return {
-        "table_updated": bool(updated_job_ids),
-        "updated_job_ids": updated_job_ids
-    }
+            print(
+                f"Job {jid}: Retrieved failed runs "
+                f"{run_ids}
 
 # COMMAND ----------
 
@@ -715,7 +740,7 @@ def build_workflow():
     })
         
 
-graph.add_edge("analysis_failed", END)
+    graph.add_edge("analysis_failed", END)
 
     # Human approval routing
     graph.add_conditional_edges(
