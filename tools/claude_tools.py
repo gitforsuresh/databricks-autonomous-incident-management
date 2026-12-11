@@ -51,7 +51,7 @@ def analyze_with_claude(job: dict[str, Any], *, model: str | None = None,
     branch = str(job.get("git_branch") or "").strip()
     commit_sha = str(job.get("git_commit_sha") or "").strip()
     ref = commit_sha or branch
-    model = model or os.getenv("ANTHROPIC_MODEL")
+    model = "claude-sonnet-5-5"
     if not model:
         raise ValueError("Set ANTHROPIC_MODEL to a model available to your account")
     api_key = WorkspaceClient().dbutils.secrets.get("anthropic", "claude_key")

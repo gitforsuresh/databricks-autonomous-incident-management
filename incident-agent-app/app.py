@@ -14,6 +14,8 @@ from typing import Any, NotRequired, TypedDict
 from urllib.parse import urlparse
 
 import requests
+from anthropic import Anthropic
+from tools.claude_tools import analyze_with_claude
 import streamlit as st
 from databricks.sdk import WorkspaceClient
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -260,7 +262,7 @@ def create_incident(job, notes):
         json={
             "short_description": f"Databricks job failed: {job['job_name']}"[:160],
             "description": "\n".join(details),
-            "work_notes": "Rule-based troubleshooting suggestions:\n\n" + notes
+            "work_notes": "Claude AI root-cause analysis and recommendations:\n\n" + notes
                           + "\n\nPlease validate before implementing.",
             "impact": "3", "urgency": "3",
         }, timeout=30)
@@ -279,6 +281,9 @@ class State(TypedDict):
     errors: NotRequired[dict[str, str]]
     update_errors: NotRequired[list[str]]
     wants_incident: NotRequired[bool]
+    wants_claude: NotRequired[bool]
+    analysis_errors: NotRequired[dict[str, str]]
+    long_analysis: NotRequired[str]
 
 
 def fetch_failed(state: State):
@@ -332,8 +337,73 @@ def route_selection(state: State):
 
 def make_notes(state: State):
     selected = set(state.get("selected") or [])
-    return {"notes": {j["job_id"]: notes_for(j) for j in state["jobs"] if j["job_id"] in selected}}
+    notes, errors = {}, {}
+    for job in state.get("jobs") or []:
+        jid = job["job_id"]
+        if jid not in selected:
+            continue
+        # Claude receives all task errors and traces for this selected job.
+        job_context = {
+            "job_id": jid,
+            "job_name": job["job_name"],
+            "git_url": job.get("git_url"),
+            "git_branch": job.get("git_branch"),
+            "job_url": job.get("job_url"),
+            "notebook_path": job["failures"][0].get("notebook_path") if job["failures"] else "",
+            "error_message": job["failures"][0].get("error_message") if job["failures"] else "",
+            "error_messages": [f["error_message"] for f in job["failures"]],
+            "error_trace": "\n\n".join(
+                f"Run {f['run_id']} / Task {f['task_key']}\n{f['error_trace']}"
+                for f in job["failures"]
+            )[:12000],
+        }
+        try:
+            result = analyze_with_claude(job_context, max_rounds=6, max_calls=12)
+            analysis = str(result.get("analysis") or "").strip()
+            if not result.get("complete") or not analysis:
+                raise RuntimeError("Claude did not complete its investigation")
+            notes[jid] = analysis
+        except Exception as exc:
+            errors[jid] = str(exc)
+    return {"notes": notes, "analysis_errors": errors}
 
+
+def route_after_notes(state: State):
+    return "approve" if state.get("notes") else END
+
+
+def ask_long_claude(state: State):
+    choice = interrupt({"type": "long_claude_question",
+                        "question": "Would you like Claude's recommendations for these long-running jobs?"})
+    return {"wants_claude": str(choice).strip().lower() in YES}
+
+
+def route_long_claude(state: State):
+    return "analyze_long" if state.get("wants_claude") else END
+
+
+def analyze_long(state: State):
+    # Long-running jobs are not necessarily failed. Do not use the failure-specific prompt.
+    jobs = state.get("jobs") or []
+    if not jobs:
+        return {"long_analysis": "No long-running jobs found."}
+    client = WorkspaceClient()
+    key = client.dbutils.secrets.get("anthropic_details", "api_key")
+    model = os.getenv("ANTHROPIC_MODEL")
+    if not model:
+        raise ValueError("ANTHROPIC_MODEL must be configured")
+    rows = [{k: row.get(k) for k in ("job_id", "job_name", "run_id", "start_time",
+            "state_message", "job_url", "run_status")} for row in jobs[:20]]
+    response = Anthropic(api_key=key).messages.create(
+        model=model, max_tokens=1500,
+        system=("You are a Databricks operations analyst. These are historical long-running "
+                "alerts, not verified live states. Recommend evidence-based diagnostic steps "
+                "for execution delays, resource contention, and dependencies. Do not invent "
+                "root causes or claim to have checked live systems."),
+        messages=[{"role": "user", "content": json.dumps(rows, default=str)}],
+    )
+    text = "\n".join(b.text for b in response.content if b.type == "text")
+    return {"long_analysis": text or "No analysis returned."}
 
 def approve(state: State):
     decision = interrupt({"type": "approval", "notes": state.get("notes") or {}})
@@ -349,6 +419,10 @@ def create_incidents(state: State):
     selected = set(state.get("selected") or [])
     for job in state.get("jobs") or []:
         if job["job_id"] not in selected:
+            continue
+        if job["job_id"] not in (state.get("notes") or {}):
+            errors[job["job_id"]] = (state.get("analysis_errors") or {}).get(
+                job["job_id"], "No Claude analysis available")
             continue
         try:
             created[job["job_id"]] = create_incident(job, state["notes"].get(job["job_id"], ""))
@@ -383,6 +457,7 @@ def build_graph(saver):
     for name, node in [
         ("fetch_failed", fetch_failed), ("fetch_long", fetch_long),
         ("ask_incident", ask_incident), ("select_jobs", select_jobs), ("make_notes", make_notes),
+        ("ask_long_claude", ask_long_claude), ("analyze_long", analyze_long),
         ("approve", approve), ("create_incidents", create_incidents),
         ("update_tracking", update_tracking),
     ]:
@@ -392,9 +467,14 @@ def build_graph(saver):
                                 {"select_jobs": "select_jobs", "ask_incident": "ask_incident", END: END})
     graph.add_conditional_edges("ask_incident", route_incident_question,
                                 {"select_jobs": "select_jobs", END: END})
-    graph.add_edge("fetch_long", END)
+    graph.add_conditional_edges("fetch_long", lambda state: "ask_long_claude" if state.get("jobs") else END,
+                                {"ask_long_claude": "ask_long_claude", END: END})
+    graph.add_conditional_edges("ask_long_claude", route_long_claude,
+                                {"analyze_long": "analyze_long", END: END})
+    graph.add_edge("analyze_long", END)
     graph.add_conditional_edges("select_jobs", route_selection, {"make_notes": "make_notes", END: END})
-    graph.add_edge("make_notes", "approve")
+    graph.add_conditional_edges("make_notes", route_after_notes,
+                                {"approve": "approve", END: END})
     graph.add_conditional_edges("approve", route_approval, {"create_incidents": "create_incidents", END: END})
     graph.add_edge("create_incidents", "update_tracking")
     graph.add_edge("update_tracking", END)
@@ -416,7 +496,8 @@ def execute(payload):
                         labels = {
                             "fetch_failed": "Checked failed jobs",
                             "fetch_long": "Checked long-running jobs",
-                            "make_notes": "Prepared troubleshooting suggestions",
+                            "make_notes": "Claude investigation completed",
+                            "analyze_long": "Long-running analysis completed",
                             "create_incidents": "Submitted incident requests",
                             "update_tracking": "Updated tracking records",
                         }
@@ -425,15 +506,27 @@ def execute(payload):
             progress.update(label="Ready" if intr else "Complete", state="complete", expanded=False)
         state = graph.get_state(config).values
         st.session_state.pending = None
-        if intr and intr.get("type") == "incident_question":
+        if intr and intr.get("type") == "long_claude_question":
+            add("assistant", "long_claude_question", jobs=state.get("jobs") or [],
+                text=intr["question"])
+            st.session_state.pending = "long_claude_question"
+        elif intr and intr.get("type") == "incident_question":
             add("assistant", "incident_question", jobs=intr["jobs"], text=intr["question"])
             st.session_state.pending = "incident_question"
         elif intr and intr.get("type") == "selection":
             add("assistant", "selection", jobs=intr["jobs"], text="Select the jobs you want to raise incidents for.")
             st.session_state.pending = "selection"
         elif intr and intr.get("type") == "approval":
-            add("assistant", "approval", notes=intr["notes"], text="Review these suggestions before creating incidents.")
+            add("assistant", "approval", notes=intr["notes"],
+                analysis_errors=state.get("analysis_errors") or {},
+                text="Review Claude's findings before creating incidents.")
             st.session_state.pending = "approval"
+        elif state.get("long_analysis"):
+            add("assistant", "long_analysis", text=state["long_analysis"])
+        elif state.get("action") == "long" and state.get("wants_claude") is False:
+            add("assistant", "text", text="No Claude analysis requested. The long-running alerts remain available above.")
+        elif state.get("action") == "incident" and state.get("selected") and not state.get("notes"):
+            add("assistant", "analysis_error", errors=state.get("analysis_errors") or {})
         elif "created" in state:
             add("assistant", "results", created=state.get("created") or {},
                 errors=state.get("errors") or {}, update_errors=state.get("update_errors") or [])
@@ -544,7 +637,20 @@ def render(msg, index, last):
     # Use a supported emoji, not the non-emoji star glyph that caused the previous error.
     with st.chat_message("assistant", avatar="🤖"):
         kind = msg["kind"]
-        if kind == "incident_question":
+        if kind == "long_claude_question":
+            st.markdown(f"### Long-running jobs\nFound **{len(msg['jobs'])}** record(s).")
+            for row in msg["jobs"]:
+                long_card(row)
+            st.markdown(msg["text"])
+            if last and st.session_state.pending == "long_claude_question":
+                a, b = st.columns(2)
+                with a:
+                    if st.button("Yes, analyze", key=f"long_yes_{index}", type="primary", use_container_width=True):
+                        st.session_state.queued = Command(resume="yes")
+                with b:
+                    if st.button("Not now", key=f"long_no_{index}", use_container_width=True):
+                        st.session_state.queued = Command(resume="no")
+        elif kind == "incident_question":
             st.markdown(f"### Failed jobs\nFound **{len(msg['jobs'])}** pending job(s).")
             for job in msg["jobs"]:
                 job_card(job, f"review_{index}")
@@ -575,8 +681,12 @@ def render(msg, index, last):
             for jid, notes in msg["notes"].items():
                 with st.container(border=True):
                     st.markdown(f"**Job {jid} · Suggested next steps**")
-                    st.code(notes, language=None)
-            st.caption("These suggestions are rule-based and require validation.")
+                    st.markdown(notes)
+                    with st.expander("Copy complete analysis"):
+                        st.code(notes, language=None)
+            for jid, error in msg.get("analysis_errors", {}).items():
+                st.warning(f"Job {jid}: Claude analysis unavailable ({error}). No incident will be created for this job.")
+            st.caption("AI-generated findings require human validation.")
             if last and st.session_state.pending == "approval":
                 a, b = st.columns([2, 1])
                 with a:
@@ -593,6 +703,15 @@ def render(msg, index, last):
             st.markdown(f"### Long-running jobs\nFound **{len(msg['jobs'])}** record(s) at the last ingestion." if msg["jobs"] else "No long-running records found.")
             for row in msg["jobs"]:
                 long_card(row)
+        elif kind == "long_analysis":
+            st.markdown("### Claude recommendations for long-running jobs")
+            st.markdown(msg["text"])
+            with st.expander("Copy analysis"):
+                st.code(msg["text"], language=None)
+        elif kind == "analysis_error":
+            st.warning("Claude could not complete the selected investigations. No incidents were created.")
+            for jid, error in msg.get("errors", {}).items():
+                st.caption(f"Job {jid}: {error}")
         elif kind == "results":
             st.markdown(f"### Incident results\n**{len(msg['created'])} created** · **{len(msg['errors'])} unsuccessful**")
             for jid, incident in msg["created"].items():
@@ -683,7 +802,7 @@ prompt = st.chat_input("Message Incident Assistant…")
 if prompt:
     text = prompt.strip()
     lower = text.lower()
-    if st.session_state.pending in ("approval", "incident_question"):
+    if st.session_state.pending in ("approval", "incident_question", "long_claude_question"):
         if lower in YES | NO:
             add("user", "text", text=text)
             st.session_state.queued = Command(resume="yes" if lower in YES else "no")

@@ -2,4 +2,7 @@ streamlit
 databricks-sdk
 langgraph
 langgraph-checkpoint-sqlite
+anthropic
+langchain-core
+PyGithub
 requests
